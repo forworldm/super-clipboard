@@ -338,7 +338,10 @@ const zhCN: TranslationDictionary = {
     const { reason } = toReason(params);
     return `生成下载链接失败：${reason}`;
   },
-  "upload.retryingRequest": (params) => `正在重试上传请求（${params.attempt}/${params.max}）`,
+  "upload.retryingRequest": (params) => {
+    const { attempt, max } = toUploadRetry(params);
+    return `正在重试上传请求（${attempt}/${max}）`;
+  },
   "toast.uploadCancelled": "文件上传已取消",
   "toast.uploadCompletionUncertain": "已停止等待上传结果，服务端可能已完成。请先查看列表，重试会核对原会话。",
   "toast.uploadFailed": (params) => {
@@ -579,7 +582,10 @@ const en: TranslationDictionary = {
     const { reason } = toReason(params);
     return `Failed to finalize the upload: ${reason}`;
   },
-  "upload.retryingRequest": (params) => `Retrying upload request (${params.attempt}/${params.max})`,
+  "upload.retryingRequest": (params) => {
+    const { attempt, max } = toUploadRetry(params);
+    return `Retrying upload request (${attempt}/${max})`;
+  },
   "toast.uploadCancelled": "File upload cancelled.",
   "toast.uploadCompletionUncertain": "Stopped waiting for the upload result. The server may have completed it. Check the list; retrying checks the original session.",
   "toast.uploadFailed": (params) => {
@@ -818,7 +824,10 @@ const ja: TranslationDictionary = {
     const { reason } = toReason(params);
     return `ダウンロードリンクの生成に失敗しました: ${reason}`;
   },
-  "upload.retryingRequest": (params) => `アップロード要求を再試行中（${params.attempt}/${params.max}）`,
+  "upload.retryingRequest": (params) => {
+    const { attempt, max } = toUploadRetry(params);
+    return `アップロード要求を再試行中（${attempt}/${max}）`;
+  },
   "toast.uploadCancelled": "ファイルのアップロードをキャンセルしました。",
   "toast.uploadCompletionUncertain": "結果の待機を停止しました。サーバー側では完了している可能性があります。一覧をご確認ください。再試行時は元のセッションを確認します。",
   "toast.uploadFailed": (params) => {
