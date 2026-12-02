@@ -153,6 +153,13 @@ type deadlineBody struct {
 	controller *http.ResponseController
 	idle       time.Duration
 	end        time.Time
+
+	mu sync.Mutex
+	// readDeadline is the deadline armed for the Read currently in flight.
+	// A timeout that fires before it is an interruption (cancellation or
+	// connection teardown), not the configured idle/total budget expiring.
+	readDeadline time.Time
+	timedOut     bool
 }
 
 func (b *deadlineBody) Read(p []byte) (int, error) {
@@ -166,7 +173,30 @@ func (b *deadlineBody) Read(p []byte) (int, error) {
 	if err := b.controller.SetReadDeadline(next); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return 0, err
 	}
-	return b.body.Read(p)
+	b.mu.Lock()
+	b.readDeadline = next
+	b.mu.Unlock()
+	n, err := b.body.Read(p)
+	if err != nil && isTimeoutError(err) {
+		b.mu.Lock()
+		b.timedOut = !time.Now().Before(b.readDeadline)
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func isTimeoutError(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// TimedOut reports whether the last read failed because the configured
+// idle/total deadline expired, as opposed to a local cancellation closing the
+// body early.
+func (b *deadlineBody) TimedOut() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.timedOut
 }
 
 func (b *deadlineBody) Close() error {
@@ -199,7 +229,11 @@ func startChunkBody(ctx context.Context, w http.ResponseWriter, body io.ReadClos
 		}
 	}()
 	return b, func() {
-		_ = controller.SetReadDeadline(time.Now())
+		// Do not arm a past read deadline on the normal path. The handler has
+		// already finished its synchronous body read, and the server's own
+		// finishRequest/abortPendingRead safely quiesces the connection. A
+		// past deadline here races the next keep-alive request's background
+		// read, whose timeout cancels the whole connection context.
 		_ = body.Close()
 		close(stop)
 		<-done

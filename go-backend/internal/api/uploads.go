@@ -589,7 +589,11 @@ func (a *App) handlePutChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	written, err := writeChunk(session.StagedPath, offset, expected, body)
 	if err != nil {
-		if ctx.Err() != nil {
+		// A socket read timeout makes net/http cancel the connection context
+		// as a side effect. Do not let that secondary cancellation rewrite the
+		// real cause into 409; a locally interrupted read still maps to the
+		// cancellation status.
+		if ctx.Err() != nil && !body.TimedOut() {
 			err = ctx.Err()
 		}
 		a.writeChunkIOError(w, err)
