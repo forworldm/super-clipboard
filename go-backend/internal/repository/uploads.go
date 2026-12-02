@@ -376,9 +376,10 @@ func (r *ClipRepository) MarkChunkReceived(uploadID string, index int, size int6
 	var status string
 	var total, chunkSize int
 	var fileSize, expiresAt int64
+	var stagedPath sql.NullString
 	if err := tx.QueryRow(
-		"SELECT status, total_chunks, chunk_size, file_size, expires_at FROM upload_sessions WHERE id = ?", uploadID).
-		Scan(&status, &total, &chunkSize, &fileSize, &expiresAt); err != nil {
+		"SELECT status, total_chunks, chunk_size, file_size, expires_at, staged_path FROM upload_sessions WHERE id = ?", uploadID).
+		Scan(&status, &total, &chunkSize, &fileSize, &expiresAt, &stagedPath); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sql.ErrNoRows
 		}
@@ -390,12 +391,8 @@ func (r *ClipRepository) MarkChunkReceived(uploadID string, index int, size int6
 	if expiresAt <= now {
 		return &SessionExpiredError{}
 	}
-	var owned bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM clips WHERE file_path = (SELECT staged_path FROM upload_sessions WHERE id = ?))", uploadID).Scan(&owned); err != nil {
+	if err := checkUploadFileWritable(tx, uploadID, stagedPath.String); err != nil {
 		return err
-	}
-	if owned {
-		return ErrUploadFileOwned
 	}
 	if index >= total || chunkSize <= 0 {
 		return ErrChunkIndexOutOfRange
@@ -475,6 +472,9 @@ func (r *ClipRepository) TryBeginComplete(uploadID string) (*UploadSession, []in
 	case UploadStatusActive:
 	default:
 		return nil, nil, errors.New("unknown upload status: " + session.Status)
+	}
+	if err := checkUploadFileWritable(tx, session.ID, session.StagedPath); err != nil {
+		return nil, nil, err
 	}
 	rows, err := tx.Query(
 		"SELECT chunk_index FROM upload_chunks WHERE upload_id = ? ORDER BY chunk_index ASC", uploadID)

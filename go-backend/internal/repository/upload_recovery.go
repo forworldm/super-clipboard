@@ -53,7 +53,13 @@ func (r *ClipRepository) recoverUploadSessions() ([]StuckCompleting, error) {
 		if err := clips.Err(); err != nil {
 			return nil, err
 		}
-		if len(matches) == 0 {
+		var owners int
+		if s.StagedPath != "" {
+			if err := tx.QueryRow("SELECT COUNT(*) FROM upload_sessions WHERE staged_path = ?", s.StagedPath).Scan(&owners); err != nil {
+				return nil, err
+			}
+		}
+		if len(matches) == 0 && owners <= 1 {
 			if s.Status == UploadStatusCompleting {
 				if _, err := tx.Exec("UPDATE upload_sessions SET status = ?, updated_at = ? WHERE id = ?", UploadStatusActive, nowUnix(), s.ID); err != nil {
 					return nil, err
@@ -62,10 +68,6 @@ func (r *ClipRepository) recoverUploadSessions() ([]StuckCompleting, error) {
 			}
 			continue
 		}
-		var owners int
-		if err := tx.QueryRow("SELECT COUNT(*) FROM upload_sessions WHERE staged_path = ?", s.StagedPath).Scan(&owners); err != nil {
-			return nil, err
-		}
 		result := StuckCompleting{UploadID: s.ID, StagedPath: s.StagedPath}
 		if len(matches) == 1 && owners == 1 && r.matchesUploadClip(s, matches[0]) {
 			if err := r.finishUploadTx(tx, s, matches[0].ID); err != nil {
@@ -73,9 +75,14 @@ func (r *ClipRepository) recoverUploadSessions() ([]StuckCompleting, error) {
 			}
 			result.RecoveredClipID = matches[0].ID
 		} else {
-			// Never make an ambiguous path writable again. Cleanup may remove
-			// the session later but must recheck the clip's actual reference.
+			// Quarantine every ambiguous owner, even without a published clip.
+			// Receipts cannot identify whose bytes survived an old collision.
+			// Clear them durably so later recovery cannot trust them after the
+			// competing references have expired or been removed.
 			if _, err := tx.Exec("UPDATE upload_sessions SET status = ?, updated_at = ? WHERE id = ?", UploadStatusCompleting, nowUnix(), s.ID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec("DELETE FROM upload_chunks WHERE upload_id = ?", s.ID); err != nil {
 				return nil, err
 			}
 			result.Conflict = true

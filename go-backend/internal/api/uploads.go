@@ -103,12 +103,8 @@ func (a *App) ensureUploadStorage(session *repository.UploadSession) (bool, erro
 		return false, err
 	}
 	defer unlock()
-	owned, err := a.Repo.IsClipFile(session.StagedPath)
-	if err != nil {
+	if err := a.Repo.CheckUploadFileWritable(session.ID, session.StagedPath); err != nil {
 		return false, err
-	}
-	if owned {
-		return false, repository.ErrUploadFileOwned
 	}
 	size, exists, err := storage.VerifyFileSize(session.StagedPath)
 	if err != nil {
@@ -455,23 +451,23 @@ func (a *App) handlePutChunk(w http.ResponseWriter, r *http.Request) {
 	uploadID := strings.TrimSpace(uploadIDFromRequest(r))
 	index, err := strconv.Atoi(strings.TrimSpace(routeParam(r, "index")))
 	if uploadID == "" || err != nil || index < 0 {
-		writeError(w, newHTTPError(http.StatusBadRequest, "分片序号无效"))
+		rejectChunkRequest(w, r, newHTTPError(http.StatusBadRequest, "分片序号无效"))
 		return
 	}
 	progress := r.URL.Query().Get("progress")
 	if progress != "" && progress != "full" && progress != "summary" {
-		writeError(w, newHTTPError(http.StatusBadRequest, "进度模式无效"))
+		rejectChunkRequest(w, r, newHTTPError(http.StatusBadRequest, "进度模式无效"))
 		return
 	}
 	idle, total, global, perUpload := a.Settings.EffectiveUploadLimits()
 	leave, admitted := a.chunkAdmission.enter(uploadID, global, perUpload)
 	if !admitted {
-		writeError(w, &apperr.UploadLimitError{})
+		rejectChunkRequest(w, r, &apperr.UploadLimitError{})
 		return
 	}
 	defer leave()
 	if r.Body == nil {
-		writeError(w, newHTTPError(http.StatusBadRequest, "分片内容缺失"))
+		rejectChunkRequest(w, r, newHTTPError(http.StatusBadRequest, "分片内容缺失"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(total)*time.Second)
@@ -662,6 +658,8 @@ func (a *App) writeChunkIOError(w http.ResponseWriter, err error) {
 		writeError(w, newHTTPError(http.StatusRequestTimeout, "上传读取超时，请重试"))
 	case errors.Is(err, context.Canceled):
 		writeError(w, newHTTPError(http.StatusConflict, "上传已取消，请重新查询会话"))
+	case errors.Is(err, repository.ErrUploadFileShared):
+		writeError(w, newHTTPError(http.StatusConflict, "上传文件存在归属冲突，请重新上传"))
 	case errors.Is(err, repository.ErrUploadAlreadyCompleted), errors.Is(err, repository.ErrUploadFileOwned):
 		writeError(w, newHTTPError(http.StatusConflict, "上传已完成或文件已交付"))
 	case errors.Is(err, sql.ErrNoRows):
@@ -848,7 +846,7 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	recreated, err := a.ensureUploadStorage(session)
 	if err != nil {
 		a.logger.Printf("ERROR:    unable to verify upload file %s: %v", session.StagedPath, err)
-		if errors.Is(err, repository.ErrUploadFileOwned) {
+		if errors.Is(err, repository.ErrUploadFileOwned) || errors.Is(err, repository.ErrUploadFileShared) {
 			a.writeChunkIOError(w, err)
 		} else {
 			writeError(w, newHTTPError(http.StatusInternalServerError, "文件校验失败，请重试"))
@@ -921,6 +919,10 @@ func (a *App) replayCompletedUpload(w http.ResponseWriter, r *http.Request, sess
 }
 
 func (a *App) writeCompleteTransitionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrUploadFileOwned) || errors.Is(err, repository.ErrUploadFileShared) {
+		a.writeChunkIOError(w, err)
+		return
+	}
 	var missing *repository.MissingChunksError
 	if errors.As(err, &missing) {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -990,7 +992,7 @@ func (a *App) writeClipCreationError(w http.ResponseWriter, err error) {
 		a.writeCompleteTransitionError(w, err)
 		return
 	}
-	if errors.Is(err, repository.ErrUploadFileOwned) {
+	if errors.Is(err, repository.ErrUploadFileOwned) || errors.Is(err, repository.ErrUploadFileShared) {
 		a.writeChunkIOError(w, err)
 		return
 	}

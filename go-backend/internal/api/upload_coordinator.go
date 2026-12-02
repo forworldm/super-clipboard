@@ -145,6 +145,24 @@ func (a *uploadAdmission) enter(id string, global, session int) (func(), bool) {
 	}, true
 }
 
+// Rejected requests have no admission slot or body watcher. Do not let the
+// HTTP/1 server drain an unread body indefinitely while flushing the rejection.
+// This connection is deliberately closed; its deadlines must not be cleared.
+// HTTP/2 Body.Close stops only this stream and needs no connection deadline.
+func rejectChunkRequest(w http.ResponseWriter, r *http.Request, err error) {
+	controller := http.NewResponseController(w)
+	if r.ProtoMajor < 2 {
+		r.Close = true
+		w.Header().Set("Connection", "close")
+		_ = controller.SetReadDeadline(time.Now())
+	}
+	_ = controller.SetWriteDeadline(time.Now().Add(time.Second))
+	if r.Body != nil {
+		_ = r.Body.Close()
+	}
+	writeError(w, err)
+}
+
 // deadlineBody refreshes the real socket deadline for each read. The fixed
 // total deadline also bounds a client that keeps sending one byte at a time.
 type deadlineBody struct {
@@ -171,6 +189,22 @@ func (b *deadlineBody) Read(p []byte) (int, error) {
 		next = b.end
 	}
 	if err := b.controller.SetReadDeadline(next); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	// Cancellation can arm an immediate deadline after the first context check
+	// but before the refresh above takes effect. Restore that interruption and
+	// do not enter Read; Body.Close may itself be waiting for the socket read.
+	if err := b.ctx.Err(); err != nil {
+		now := time.Now()
+		_ = b.controller.SetReadDeadline(now)
+		if !now.Before(next) {
+			// A configured socket timeout can cancel the connection before
+			// Read starts too. Preserve 408 rather than reporting that as 409.
+			b.mu.Lock()
+			b.timedOut = true
+			b.mu.Unlock()
+			return 0, context.DeadlineExceeded
+		}
 		return 0, err
 	}
 	b.mu.Lock()

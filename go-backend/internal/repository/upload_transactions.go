@@ -121,12 +121,8 @@ func (r *ClipRepository) PrepareChunkWrite(uploadID string, index int, size int6
 	if want != size {
 		return &ChunkSizeMismatchError{Index: index, Got: size, Want: want}
 	}
-	var referenced bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM clips WHERE file_path = ?)", s.StagedPath).Scan(&referenced); err != nil {
+	if err := checkUploadFileWritable(tx, s.ID, s.StagedPath); err != nil {
 		return err
-	}
-	if referenced {
-		return ErrUploadFileOwned
 	}
 	if _, err := tx.Exec("DELETE FROM upload_chunks WHERE upload_id = ? AND chunk_index = ?", uploadID, index); err != nil {
 		return err
@@ -135,6 +131,36 @@ func (r *ClipRepository) PrepareChunkWrite(uploadID string, index int, size int6
 }
 
 var ErrUploadFileOwned = errors.New("upload file is already owned by a clip")
+var ErrUploadFileShared = errors.New("upload file is referenced by another upload")
+
+type uploadFileQuerier interface {
+	QueryRow(string, ...interface{}) *sql.Row
+}
+
+// CheckUploadFileWritable must be called under the application's path guard.
+// O_EXCL protects new files, but upgraded databases may contain shared paths.
+func (r *ClipRepository) CheckUploadFileWritable(uploadID, path string) error {
+	return checkUploadFileWritable(r.db, uploadID, path)
+}
+
+func checkUploadFileWritable(q uploadFileQuerier, uploadID, path string) error {
+	if path == "" {
+		return nil // Legacy repository-only sessions may have no container.
+	}
+	var clipOwner, otherUpload bool
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM clips WHERE file_path = ?),
+		EXISTS(SELECT 1 FROM upload_sessions WHERE staged_path = ? AND id <> ?)`,
+		path, path, uploadID).Scan(&clipOwner, &otherUpload); err != nil {
+		return err
+	}
+	if clipOwner {
+		return ErrUploadFileOwned
+	}
+	if otherUpload {
+		return ErrUploadFileShared
+	}
+	return nil
+}
 
 // CompleteUploadWithClip atomically transfers ownership and quota. No caller
 // can observe a committed clip without its completed idempotency record.
@@ -163,12 +189,8 @@ func (r *ClipRepository) CompleteUploadWithClip(uploadID string) (*models.Clip, 
 	if received != s.TotalChunks {
 		return nil, &MissingChunksError{}
 	}
-	var referenced bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM clips WHERE file_path = ?)", s.StagedPath).Scan(&referenced); err != nil {
+	if err := checkUploadFileWritable(tx, s.ID, s.StagedPath); err != nil {
 		return nil, err
-	}
-	if referenced {
-		return nil, ErrUploadFileOwned
 	}
 	if s.ClipAccessToken != nil && *s.ClipAccessToken != "" {
 		var owner string
