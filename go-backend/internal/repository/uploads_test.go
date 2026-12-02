@@ -409,6 +409,12 @@ func TestCreateOrGetUploadSession(t *testing.T) {
 		t.Fatalf("expire: %v", err)
 	}
 	params.RequestID = "req-1"
+	if _, _, err := repo.CreateOrGetUploadSession(params); err == nil {
+		t.Fatal("expired key must be returned for coordinated cleanup")
+	}
+	if _, err := repo.AbortUploadSession(s1.ID); err != nil {
+		t.Fatal(err)
+	}
 	s4, created4, err := repo.CreateOrGetUploadSession(params)
 	if err != nil || !created4 {
 		t.Fatalf("expired key must create fresh: created=%v err=%v", created4, err)
@@ -479,9 +485,6 @@ func TestFailCompleteKeepsQuotaReservation(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("create: %v", err)
-	}
-	if err := repo.ReserveUploadQuota(700, 0); err != nil {
-		t.Fatalf("reserve: %v", err)
 	}
 	if err := repo.MarkChunkReceived(s.ID, 0, 700); err != nil {
 		t.Fatalf("mark chunk: %v", err)

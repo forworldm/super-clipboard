@@ -463,7 +463,7 @@ var errPreallocate = fmt.Errorf("pre-allocation failed")
 // used to be hardest to reason about: the session row is committed (so it owns
 // the reservation) and the container creation then fails. The abort returns the
 // reservation through the quota_released CAS exactly ONCE -- the handler's
-// deferred compensation must not decrement a second time -- so a live sentinel
+// atomic session cleanup must not decrement a second time -- so a live sentinel
 // reservation is left untouched and the idempotency key is free for the retry.
 func TestInitPreallocationFailureReturnsReservation(t *testing.T) {
 	app := newTestApp(t, quotaSettings(2000, 0, 0))

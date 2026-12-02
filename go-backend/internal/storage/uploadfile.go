@@ -1,25 +1,7 @@
-// Package storage -- pre-allocated (single file) chunked upload helpers.
-//
-// Upload layout (replaces the old "one directory + one file per chunk" model):
-//
-//   - INIT already knows fileSize (declared by the client, budgeted by the upload
-//     quota) and chunkSize (server generated), so every chunk's [start, end)
-//     byte range is known up-front. INIT therefore creates the FINAL storage file
-//     once and extends it to fileSize (sparse on every mainstream filesystem), so
-//     the upload never needs a second copy of the bytes.
-//   - PUT writes its payload straight into that file's byte range with
-//     pwrite(2) (os.File.WriteAt), which is atomic per call and idempotent: a
-//     retried chunk simply rewrites the same range. No temp file, no rename.
-//   - COMPLETE does no IO at all: the bytes are already in their final position,
-//     so there is nothing to merge and no window where the API blocks on a large
-//     file. The database is the single source of truth for "which chunks landed".
-//
-// All helpers are pure file IO: no DB access, no global locks, and every write
-// targets a disjoint byte range, so parallel PUTs of the same upload cannot
-// corrupt each other. A crash in the middle of a PUT can only leave a partially
-// written range; because the receipt for that chunk is committed to the database
-// only AFTER the bytes are durable, such a range is never considered received and
-// the client simply re-uploads that chunk (rewriting the very same range).
+// Package storage provides pure file I/O for preallocated uploads. The API
+// coordinates overlapping writes and file lifecycle. A receipt may only be
+// published after WriteChunkRange succeeds; old receipts must be invalidated
+// before overwriting their byte range.
 package storage
 
 import (
@@ -43,11 +25,16 @@ var ErrChunkTooLarge = errors.New("chunk too large")
 // The path is handed to a session at INIT and is already the FINAL clip path, so
 // COMPLETE never moves the file.
 func FinalStoragePath(dir, filename, mime string) (string, string) {
+	return FinalStoragePathAt(dir, filename, mime, time.Now().UTC())
+}
+
+// FinalStoragePathAt produces a candidate only; O_EXCL decides ownership.
+func FinalStoragePathAt(dir, filename, mime string, now time.Time) (string, string) {
 	safeName := filename
 	if strings.TrimSpace(safeName) == "" {
 		safeName = "uploaded"
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	timestamp := fmt.Sprintf("%s%06d", now.Format("20060102150405"), now.Nanosecond()/1000)
 	base := filepath.Base(strings.ReplaceAll(safeName, "\\", "/"))
 	suffix := filepath.Ext(base)
@@ -58,10 +45,9 @@ func FinalStoragePath(dir, filename, mime string) (string, string) {
 	return storageName, filepath.Join(dir, storageName)
 }
 
-// PreallocateFile creates path (if needed) and extends it to size bytes. The
-// file is created with its final name and final length, which is what makes a
-// merge-free COMPLETE possible: absence of bytes is represented by the file's
-// size, presence of recorded bytes by the upload_chunks rows.
+// PreallocateFile resizes a caller-owned container. It is a legacy repair
+// helper, NOT exclusive creation; new uploads must use CreateUploadFile.
+// Invalidate receipts before calling it under exclusive lifecycle protection.
 func PreallocateFile(path string, size int64) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("storage path is required")
@@ -110,14 +96,17 @@ func EnsureFileSize(path string, size int64) (recreated bool, err error) {
 			return false, nil
 		}
 	}
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return false, statErr
+	}
 	if err := PreallocateFile(path, size); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// ResetFile truncates path back to size bytes, discarding every written range.
-// Used when the receipt table or the file itself was diagnosed as inconsistent.
+// ResetFile restores the declared length of an owned container. Existing
+// prefix bytes may remain; callers must clear all receipts before resizing.
 func ResetFile(path string, size int64) error {
 	return PreallocateFile(path, size)
 }
@@ -153,10 +142,14 @@ func WriteChunkRange(path string, offset int64, expected int64, r io.Reader) (in
 		}
 		read, readErr := io.ReadFull(r, buf[:want])
 		if read > 0 {
-			if _, writeErr := f.WriteAt(buf[:read], offset+written); writeErr != nil {
+			n, writeErr := f.WriteAt(buf[:read], offset+written)
+			written += int64(n)
+			if writeErr != nil {
 				return written, fmt.Errorf("unable to write chunk: %w", writeErr)
 			}
-			written += int64(read)
+			if n != read {
+				return written, io.ErrShortWrite
+			}
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -174,6 +167,13 @@ func WriteChunkRange(path string, offset int64, expected int64, r io.Reader) (in
 	}
 	if probeErr != nil && !errors.Is(probeErr, io.EOF) {
 		return written, fmt.Errorf("unable to read chunk: %w", probeErr)
+	}
+	if probeErr == nil {
+		return written, io.ErrNoProgress
+	}
+	// Sync the same inode that received WriteAt, never reopen by path.
+	if err := f.Sync(); err != nil {
+		return written, fmt.Errorf("unable to flush upload file: %w", err)
 	}
 	return written, nil
 }
@@ -203,6 +203,9 @@ func VerifyFileSize(path string) (int64, bool, error) {
 			return 0, false, nil
 		}
 		return 0, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, false, errors.New("upload path is not a regular file")
 	}
 	return info.Size(), true, nil
 }

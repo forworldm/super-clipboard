@@ -6,14 +6,13 @@ package api
 // COMPLETE) and the ledger/counters are then read back from the repository.
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"testing"
 	"time"
 
-	"github.com/pixia1234/super-clipboard/backend/internal/models"
 	"github.com/pixia1234/super-clipboard/backend/internal/repository"
-	"github.com/pixia1234/super-clipboard/backend/internal/storage"
 )
 
 // TestSessionCapCountsCompletingSessions: the cap must be evaluated against the
@@ -134,57 +133,30 @@ func TestPurgeReclaimsStaleCompletingSessionThroughTheCleanupWorker(t *testing.T
 	}
 }
 
-// TestRollbackDanglingClipGuard covers the narrow interleaving the purge grace
-// window cannot cover on its own: COMPLETE inserted its clip row, the cleanup
-// worker reclaimed the (expired) session and unlinked the container, and only
-// then does the completing->completed flip lose the row. Publishing that clip
-// would be a 201 for a download that can only 404, so the guard deletes it --
-// while a missing file is never guessed at (a stat error keeps the clip).
-func TestRollbackDanglingClipGuard(t *testing.T) {
+// TestCompletedUploadIsImmutable protects both bytes and its durable receipts.
+func TestCompletedUploadIsImmutable(t *testing.T) {
 	app := newTestApp(t, smallChunkSettings())
 	data := deterministicBytes(4096)
-	init := initClipUpload(t, app, "dangling.bin", int64(len(data)), "application/octet-stream", "env-dangling", nil)
-	uploadID := init["uploadId"].(string)
-	requireStatus(t, putChunk(t, app, uploadID, 0, data), http.StatusOK)
-	rec := completeUpload(t, app, uploadID, nil)
-	requireStatus(t, rec, http.StatusCreated)
-	clipID := decode(t, rec)["id"].(string)
-
-	clip, err := app.Repo.GetClip(clipID)
-	if err != nil || clip == nil || clip.StoredFile == nil {
-		t.Fatalf("load clip: %+v (%v)", clip, err)
+	init := initClipUpload(t, app, "immutable.bin", int64(len(data)), "application/octet-stream", "env-immutable", nil)
+	id := init["uploadId"].(string)
+	requireStatus(t, putChunk(t, app, id, 0, data), http.StatusOK)
+	done := completeUpload(t, app, id, nil)
+	requireStatus(t, done, http.StatusCreated)
+	clipID := decode(t, done)["id"].(string)
+	requireStatus(t, putChunk(t, app, id, 0, bytes.Repeat([]byte{0xff}, len(data))), http.StatusConflict)
+	requireStatus(t, do(t, app, http.MethodDelete, "/api/uploads/"+id, nil), http.StatusConflict)
+	if err := app.Repo.ClearChunkReceipts(id); err == nil {
+		t.Fatal("completed receipts must be immutable")
 	}
-	// The container is still there: the guard must leave the clip alone.
-	if app.rollbackDanglingClip(clip) {
-		t.Fatal("a clip whose file exists must never be rolled back")
+	if err := app.Repo.DeleteChunkReceipt(id, 0); err != nil {
+		t.Fatal(err)
 	}
-	if kept, _ := app.Repo.GetClip(clipID); kept == nil {
-		t.Fatal("the clip must survive")
+	if count, _ := app.Repo.CountReceivedChunks(id); count != 1 {
+		t.Fatalf("completed receipt lost: %d", count)
 	}
-
-	// Now the container is gone (a purge / manual delete): the guard removes the
-	// clip row and returns its stored-bytes charge.
-	if err := storage.RemoveUploadFile(clip.StoredFile.Path); err != nil {
-		t.Fatalf("remove file: %v", err)
-	}
-	if !app.rollbackDanglingClip(clip) {
-		t.Fatal("a clip whose file vanished must be rolled back")
-	}
-	if gone, _ := app.Repo.GetClip(clipID); gone != nil {
-		t.Fatalf("the dangling clip must be deleted, got %+v", gone)
-	}
-	if used, err := app.Repo.ClipQuotaValue(); err != nil || used != 0 {
-		t.Fatalf("stored-clip ledger = %d (err %v), want 0 after the rollback", used, err)
-	}
-	// A stat error means "unknown", and unknown keeps the clip.
-	unknown := &models.Clip{
-		ID: clipID, EnvironmentID: "env-dangling",
-		StoredFile: &models.StoredFile{Name: "x", Size: 1, Mime: "text/plain", Path: ""},
-	}
-	if app.rollbackDanglingClip(unknown) {
-		t.Fatal("a clip without a usable path must never be rolled back")
-	}
-	if app.rollbackDanglingClip(nil) {
-		t.Fatal("nil clip must be ignored")
+	file := do(t, app, http.MethodGet, "/api/clips/"+clipID+"/file?environmentId=env-immutable", nil)
+	requireStatus(t, file, http.StatusOK)
+	if !bytes.Equal(file.Body.Bytes(), data) {
+		t.Fatal("published clip was overwritten")
 	}
 }

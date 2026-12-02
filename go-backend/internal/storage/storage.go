@@ -3,9 +3,9 @@ package storage
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -113,42 +113,40 @@ func decodeBase64Loose(encoded string) ([]byte, error) {
 // StoreDataURL mirrors `store_data_url`: it decodes the data URL, writes it into
 // dir and returns the StoredFile metadata persisted alongside the clip.
 func StoreDataURL(dir string, filename string, dataURL string) (*models.StoredFile, error) {
+	stored, release, err := StoreDataURLGuarded(dir, filename, dataURL, func(string) (func(), error) {
+		return func() {}, nil
+	})
+	if release != nil {
+		release()
+	}
+	return stored, err
+}
+
+// StoreDataURLGuarded keeps the chosen path locked through DB publication.
+// acquire only coordinates file identity; storage has no database dependency.
+// The caller must release the returned guard on every path.
+func StoreDataURLGuarded(dir, filename, dataURL string, acquire func(string) (func(), error)) (*models.StoredFile, func(), error) {
 	mime, data, err := ParseDataURL(dataURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	safeName := filename
-	if strings.TrimSpace(safeName) == "" {
-		safeName = "uploaded"
+	if strings.TrimSpace(filename) == "" {
+		filename = "uploaded"
 	}
-
-	now := time.Now().UTC()
-	timestamp := fmt.Sprintf("%s%06d", now.Format("20060102150405"), now.Nanosecond()/1000)
-
-	// Only the last path element contributes to the on-disk suffix so a crafted
-	// filename cannot inject separators. The original name is kept as metadata.
-	base := filepath.Base(strings.ReplaceAll(safeName, "\\", "/"))
-	suffix := filepath.Ext(base)
-	guessedSuffix := GuessExtension(mime)
-	finalSuffix := suffix
-	if finalSuffix == "" {
-		finalSuffix = guessedSuffix
+	for attempt := 0; attempt < FileCreateAttempts; attempt++ {
+		_, path := FinalStoragePathAt(dir, filename, mime, time.Now().UTC().Add(time.Duration(attempt)*time.Microsecond))
+		release, err := acquire(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = CreateDataFile(path, data)
+		if err == nil {
+			return &models.StoredFile{Name: filename, Size: int64(len(data)), Mime: mime, Path: path}, release, nil
+		}
+		release()
+		if !errors.Is(err, os.ErrExist) {
+			return nil, nil, err
+		}
 	}
-
-	storageName := timestamp + finalSuffix
-	destination := filepath.Join(dir, storageName)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("unable to prepare storage dir: %w", err)
-	}
-	if err := os.WriteFile(destination, data, 0o644); err != nil {
-		return nil, fmt.Errorf("unable to persist uploaded file: %w", err)
-	}
-
-	return &models.StoredFile{
-		Name: safeName,
-		Size: int64(len(data)),
-		Mime: mime,
-		Path: destination,
-	}, nil
+	return nil, nil, ErrFileCollision
 }

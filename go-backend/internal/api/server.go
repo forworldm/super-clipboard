@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,18 +36,22 @@ type App struct {
 	Settings *config.Settings
 	Repo     *repository.ClipRepository
 
-	router *router
-	mounts []staticMount
-	logger *log.Logger
-	client *http.Client
+	router         *router
+	mounts         []staticMount
+	logger         *log.Logger
+	client         *http.Client
+	uploadLocks    keyedLocks
+	chunkAdmission uploadAdmission
 	// freeBytesFn probes free disk space for the upload watermark; nil means
 	// "use defaultFreeDiskBytes". Tests inject a deterministic probe here.
 	freeBytesFn func(path string) (int64, error)
-	// preallocateUploadFn creates/resizes the byte container of a session; nil
-	// means "use storage.PreallocateFile". It is a test seam: the only way to
+	// preallocateUploadFn exclusively creates a session container; nil
+	// means "use storage.CreateUploadFile". It is a test seam: the only way to
 	// exercise the "row committed but container creation failed" path, which is
 	// where the upload quota reservation must be handed back exactly once.
 	preallocateUploadFn func(path string, size int64) error
+	// writeChunkFn injects partial-write/sync failures without changing receipts.
+	writeChunkFn func(string, int64, int64, io.Reader) (int64, error)
 }
 
 // defaultFreeDiskBytes is the production free-space probe (statfs). It is a
@@ -63,6 +69,8 @@ func NewApp(settings *config.Settings, repo *repository.ClipRepository) *App {
 		logger:   log.New(os.Stderr, "", log.LstdFlags),
 		client:   &http.Client{Timeout: time.Duration(settings.CaptchaTimeoutSeconds * float64(time.Second))},
 	}
+
+	repo.SetFileRemover(app.removeUnreferencedFile)
 
 	// if settings.static_root.exists(): app.mount("/static", ...) / app.mount("/assets", ...)
 	if settings.StaticRootExists() {
@@ -244,14 +252,15 @@ func (a *App) Run() error {
 
 // RunWithContext serves until ctx is cancelled.
 func (a *App) RunWithContext(ctx context.Context) error {
-	// @app.on_event("startup")
+	// Recover old upload ownership before inactive clips can lose their files.
+	if err := a.ReconcileUploadsOnStartup(); err != nil {
+		return err
+	}
 	if purged, err := a.Repo.PurgeInactive(); err != nil {
 		a.logger.Printf("ERROR:    startup purge failed: %v", err)
 	} else if purged > 0 {
 		a.logger.Printf("INFO:     startup purge removed %d inactive clip(s)", purged)
 	}
-	// Chunked-upload crash recovery (power loss / kill -9 mid-assembly).
-	a.ReconcileUploadsOnStartup()
 
 	workerCtx, cancelWorker := context.WithCancel(ctx)
 	defer cancelWorker()
@@ -264,6 +273,9 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
 	}
 
 	errChan := make(chan error, 1)
@@ -286,6 +298,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancelShutdown()
 		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
 			return err
 		}
 		<-errChan

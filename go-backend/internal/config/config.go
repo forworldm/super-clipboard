@@ -40,8 +40,12 @@ type Settings struct {
 	// Admin API auth key (empty means disabled).
 	AdminAPIKey string
 	// Chunked upload settings (server-generated, never trust client values).
-	UploadChunkSizeBytes    int
-	UploadSessionTTLSeconds int
+	UploadChunkSizeBytes       int
+	UploadSessionTTLSeconds    int
+	UploadReadIdleSeconds      int
+	UploadReadTotalSeconds     int
+	MaxInflightChunks          int
+	MaxInflightChunksPerUpload int
 	// CompletedUploadTTLSeconds is the idempotency window of a FINISHED upload
 	// session. A successful upload never needs its row again (the clip is the
 	// deliverable); the row is kept only so a client that lost the response can
@@ -88,19 +92,23 @@ const (
 // Defaults returns the same defaults as the Python Settings class.
 func Defaults() *Settings {
 	return &Settings{
-		DatabasePath:            "backend/storage/clipboard.db",
-		FileStorageDir:          "backend/storage/files",
-		AppHost:                 "0.0.0.0",
-		AppPort:                 5173,
-		DefaultMaxDownloads:     10,
-		MaxAllowedDownloads:     500,
-		CleanupIntervalSeconds:  300,
-		MaxFileSizeBytes:        50 * 1024 * 1024,
-		TokenExpiryHours:        720,
-		StaticRoot:              "dist",
-		CaptchaTimeoutSeconds:   6.0,
-		UploadChunkSizeBytes:    1 << 20,      // 1 MiB per chunk, server-generated
-		UploadSessionTTLSeconds: 24 * 60 * 60, // 24h resume window
+		DatabasePath:               "backend/storage/clipboard.db",
+		FileStorageDir:             "backend/storage/files",
+		AppHost:                    "0.0.0.0",
+		AppPort:                    5173,
+		DefaultMaxDownloads:        10,
+		MaxAllowedDownloads:        500,
+		CleanupIntervalSeconds:     300,
+		MaxFileSizeBytes:           50 * 1024 * 1024,
+		TokenExpiryHours:           720,
+		StaticRoot:                 "dist",
+		CaptchaTimeoutSeconds:      6.0,
+		UploadChunkSizeBytes:       1 << 20,      // 1 MiB per chunk, server-generated
+		UploadSessionTTLSeconds:    24 * 60 * 60, // 24h resume window
+		UploadReadIdleSeconds:      60,
+		UploadReadTotalSeconds:     300,
+		MaxInflightChunks:          64,
+		MaxInflightChunksPerUpload: 4,
 		// Finished sessions only stay for a short replay window.
 		CompletedUploadTTLSeconds: DefaultCompletedUploadTTLSeconds,
 		UploadTotalQuotaBytes:     DefaultUploadTotalQuotaBytes,
@@ -309,24 +317,77 @@ func LoadFrom(environ []string, envFilePath string) (*Settings, error) {
 	}
 
 	steps := []func() error{
-		func() error { return intVar("APP_PORT", &s.AppPort) },
-		func() error { return intVar("DEFAULT_MAX_DOWNLOADS", &s.DefaultMaxDownloads) },
-		func() error { return intVar("MAX_ALLOWED_DOWNLOADS", &s.MaxAllowedDownloads) },
-		func() error { return intVar("CLEANUP_INTERVAL_SECONDS", &s.CleanupIntervalSeconds) },
-		func() error { return int64Var("MAX_FILE_SIZE_BYTES", &s.MaxFileSizeBytes) },
-		func() error { return intVar("TOKEN_EXPIRY_HOURS", &s.TokenExpiryHours) },
-		func() error { return floatVar("CAPTCHA_TIMEOUT_SECONDS", &s.CaptchaTimeoutSeconds) },
-		func() error { return intVar("UPLOAD_CHUNK_SIZE_BYTES", &s.UploadChunkSizeBytes) },
-		func() error { return intVar("UPLOAD_SESSION_TTL_SECONDS", &s.UploadSessionTTLSeconds) },
-		func() error { return intVar("UPLOAD_COMPLETED_TTL_SECONDS", &s.CompletedUploadTTLSeconds) },
-		func() error { return int64Var("UPLOAD_TOTAL_QUOTA_BYTES", &s.UploadTotalQuotaBytes) },
-		func() error { return intVar("MAX_ACTIVE_UPLOAD_SESSIONS", &s.MaxActiveUploadSessions) },
-		func() error { return int64Var("MIN_FREE_DISK_BYTES", &s.MinFreeDiskBytes) },
-		func() error { return int64Var("STORED_TOTAL_QUOTA_BYTES", &s.StoredTotalQuotaBytes) },
+		func() error {
+			return intVar("APP_PORT", &s.AppPort)
+		},
+		func() error {
+			return intVar("DEFAULT_MAX_DOWNLOADS", &s.DefaultMaxDownloads)
+		},
+		func() error {
+			return intVar("MAX_ALLOWED_DOWNLOADS", &s.MaxAllowedDownloads)
+		},
+		func() error {
+			return intVar("CLEANUP_INTERVAL_SECONDS", &s.CleanupIntervalSeconds)
+		},
+		func() error {
+			return int64Var("MAX_FILE_SIZE_BYTES", &s.MaxFileSizeBytes)
+		},
+		func() error {
+			return intVar("TOKEN_EXPIRY_HOURS", &s.TokenExpiryHours)
+		},
+		func() error {
+			return floatVar("CAPTCHA_TIMEOUT_SECONDS", &s.CaptchaTimeoutSeconds)
+		},
+		func() error {
+			return intVar("UPLOAD_CHUNK_SIZE_BYTES", &s.UploadChunkSizeBytes)
+		},
+		func() error {
+			return intVar("UPLOAD_SESSION_TTL_SECONDS", &s.UploadSessionTTLSeconds)
+		},
+		func() error {
+			return intVar("UPLOAD_READ_IDLE_SECONDS", &s.UploadReadIdleSeconds)
+		},
+		func() error {
+			return intVar("UPLOAD_READ_TOTAL_SECONDS", &s.UploadReadTotalSeconds)
+		},
+		func() error {
+			return intVar("MAX_INFLIGHT_CHUNKS", &s.MaxInflightChunks)
+		},
+		func() error {
+			return intVar("MAX_INFLIGHT_CHUNKS_PER_UPLOAD", &s.MaxInflightChunksPerUpload)
+		},
+		func() error {
+			return intVar("UPLOAD_COMPLETED_TTL_SECONDS", &s.CompletedUploadTTLSeconds)
+		},
+		func() error {
+			return int64Var("UPLOAD_TOTAL_QUOTA_BYTES", &s.UploadTotalQuotaBytes)
+		},
+		func() error {
+			return intVar("MAX_ACTIVE_UPLOAD_SESSIONS", &s.MaxActiveUploadSessions)
+		},
+		func() error {
+			return int64Var("MIN_FREE_DISK_BYTES", &s.MinFreeDiskBytes)
+		},
+		func() error {
+			return int64Var("STORED_TOTAL_QUOTA_BYTES", &s.StoredTotalQuotaBytes)
+		},
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {
 			return nil, err
+		}
+	}
+	for _, guard := range []struct {
+		name       string
+		value, max int
+	}{
+		{"UPLOAD_READ_IDLE_SECONDS", s.UploadReadIdleSeconds, 86400},
+		{"UPLOAD_READ_TOTAL_SECONDS", s.UploadReadTotalSeconds, 86400},
+		{"MAX_INFLIGHT_CHUNKS", s.MaxInflightChunks, 65536},
+		{"MAX_INFLIGHT_CHUNKS_PER_UPLOAD", s.MaxInflightChunksPerUpload, 65536},
+	} {
+		if guard.value <= 0 || guard.value > guard.max {
+			return nil, fmt.Errorf("%s%s: value must be between 1 and %d", EnvPrefix, guard.name, guard.max)
 		}
 	}
 	// Global upload quota guards: negatives are configuration errors (a
@@ -399,4 +460,26 @@ func LoadFrom(environ []string, envFilePath string) (*Settings, error) {
 		}
 	}
 	return s, nil
+}
+
+// EffectiveUploadLimits also supports hand-built settings. Limits cannot be
+// disabled: slow bodies must always have a finite resource and time budget.
+func (s *Settings) EffectiveUploadLimits() (idle, total, global, perUpload int) {
+	idle, total, global, perUpload = 60, 300, 64, 4
+	if s == nil {
+		return
+	}
+	if s.UploadReadIdleSeconds > 0 && s.UploadReadIdleSeconds <= 86400 {
+		idle = s.UploadReadIdleSeconds
+	}
+	if s.UploadReadTotalSeconds > 0 && s.UploadReadTotalSeconds <= 86400 {
+		total = s.UploadReadTotalSeconds
+	}
+	if s.MaxInflightChunks > 0 && s.MaxInflightChunks <= 65536 {
+		global = s.MaxInflightChunks
+	}
+	if s.MaxInflightChunksPerUpload > 0 && s.MaxInflightChunksPerUpload <= 65536 {
+		perUpload = s.MaxInflightChunksPerUpload
+	}
+	return
 }

@@ -154,19 +154,23 @@ func (a *App) handleGetClipByCode(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveFile mirrors `_resolve_file` in main.py.
-func (a *App) resolveFile(request *schemas.ClipCreateRequest) (*models.StoredFile, error) {
+func (a *App) resolveFile(r *http.Request, request *schemas.ClipCreateRequest) (*models.StoredFile, func(), error) {
 	if request.Payload.File == nil {
-		return nil, newHTTPError(http.StatusBadRequest, "文件数据缺失")
+		return nil, nil, newHTTPError(http.StatusBadRequest, "文件数据缺失")
 	}
-	storedFile, err := storage.StoreDataURL(a.Settings.FileStorageDir, request.Payload.File.Name, request.Payload.File.DataURL)
+	stored, release, err := storage.StoreDataURLGuarded(a.Settings.FileStorageDir, request.Payload.File.Name, request.Payload.File.DataURL,
+		func(path string) (func(), error) {
+			return a.uploadLocks.acquire(r.Context(), pathKey(path), true, false, nil)
+		})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if storedFile.Size > a.Settings.MaxFileSizeBytes {
-		_ = os.Remove(storedFile.Path)
-		return nil, newHTTPError(http.StatusBadRequest, "文件体积超过限制")
+	if stored.Size > a.Settings.MaxFileSizeBytes {
+		_ = a.removeUnreferencedFileLocked(stored.Path)
+		release()
+		return nil, nil, newHTTPError(http.StatusBadRequest, "文件体积超过限制")
 	}
-	return storedFile, nil
+	return stored, release, nil
 }
 
 func (a *App) ensureAccessTokenOwner(token string, environmentID string) error {
@@ -225,13 +229,19 @@ func (a *App) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var storedFile *models.StoredFile
+	var releaseFile func()
+	defer func() {
+		if releaseFile != nil {
+			releaseFile()
+		}
+	}()
 	clip, err := func() (*models.Clip, error) {
 		if request.Type == models.ClipTypeFile {
-			resolved, resolveErr := a.resolveFile(request)
+			resolved, release, resolveErr := a.resolveFile(r, request)
 			if resolveErr != nil {
 				return nil, resolveErr
 			}
-			storedFile = resolved
+			storedFile, releaseFile = resolved, release
 		}
 		var text *string
 		if request.Type == models.ClipTypeText {
@@ -251,7 +261,7 @@ func (a *App) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err != nil {
 		if storedFile != nil {
-			_ = os.Remove(storedFile.Path)
+			_ = a.removeUnreferencedFileLocked(storedFile.Path)
 		}
 		var valueError *apperr.ValueError
 		if errors.As(err, &valueError) {
@@ -302,12 +312,8 @@ func (a *App) handleTrackDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, newHTTPError(http.StatusNotFound, "片段未找到"))
 		return
 	}
-	if !clip.IsActive() && reached {
-		if _, err := a.Repo.DeleteClip(clipID, normalized); err != nil {
-			a.logger.Printf("ERROR:    unable to drop exhausted clip %s: %v", clipID, err)
-		}
-		writeError(w, newHTTPError(http.StatusGone, "片段已过期或销毁"))
-		return
+	if reached {
+		a.scheduleDelete(clip.ID, normalized)
 	}
 	writeJSON(w, http.StatusOK, schemas.IncrementResponse{
 		Clip:    schemas.ClipFromModel(clip, utils.BuildBaseURL(r)),
@@ -358,7 +364,7 @@ func (a *App) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, reached, err := a.Repo.IncrementDownloads(clipID, normalized)
+	updated, reached, file, err := a.claimDownload(r, clip)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -368,13 +374,14 @@ func (a *App) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer file.Close()
 	mediaType := "application/octet-stream"
 	fileName := "clip"
 	if updated.StoredFile != nil {
 		mediaType = updated.StoredFile.Mime
 		fileName = updated.StoredFile.Name
 	}
-	if err := writeFileResponse(w, r, filePath, mediaType, fileName); err != nil {
+	if err := writeOpenFileResponse(w, r, file, mediaType, fileName); err != nil {
 		a.logger.Printf("ERROR:    unable to stream %s: %v", filePath, err)
 		writeError(w, newHTTPError(http.StatusGone, "文件已丢失"))
 		return
@@ -464,12 +471,19 @@ func (a *App) resolveDirectLink(w http.ResponseWriter, r *http.Request, identifi
 		writeError(w, err)
 		return
 	}
-	updated, reached, err := a.incrementClipDownloads(clip)
+	updated, reached, file, err := a.claimDownload(r, clip)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	a.dispatchClipResponse(w, r, updated, reached, raw)
+	if updated == nil {
+		writeError(w, newHTTPError(http.StatusNotFound, "直链不存在或已过期"))
+		return
+	}
+	if file != nil {
+		defer file.Close()
+	}
+	a.dispatchClipResponse(w, r, updated, reached, raw, file)
 }
 
 // getActiveClip mirrors `_get_active_clip`.
@@ -516,20 +530,39 @@ func (a *App) getActiveClip(identifier string) (*models.Clip, error) {
 	return clip, nil
 }
 
-// incrementClipDownloads mirrors `_increment_clip_downloads`.
-func (a *App) incrementClipDownloads(clip *models.Clip) (*models.Clip, bool, error) {
+// claimDownload opens the file and claims its slot while path ownership is
+// stable, then releases the guard BEFORE streaming. Cleanup may unlink the path
+// but cannot invalidate the open descriptor of an authorized download.
+func (a *App) claimDownload(r *http.Request, clip *models.Clip) (*models.Clip, bool, *os.File, error) {
+	var file *os.File
+	if clip.StoredFile != nil {
+		unlock, err := a.uploadLocks.acquire(r.Context(), pathKey(clip.StoredFile.Path), false, false, nil)
+		if err != nil {
+			return nil, false, nil, err
+		}
+		defer unlock()
+		file, err = os.Open(clip.StoredFile.Path)
+		if err != nil {
+			return nil, false, nil, newHTTPError(http.StatusGone, "文件已丢失")
+		}
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			file.Close()
+			return nil, false, nil, newHTTPError(http.StatusGone, "文件已丢失")
+		}
+	}
 	updated, reached, err := a.Repo.IncrementDownloads(clip.ID, clip.EnvironmentID)
-	if err != nil {
-		return nil, false, err
+	if err != nil || updated == nil {
+		if file != nil {
+			file.Close()
+		}
+		return nil, false, nil, err
 	}
-	if updated == nil {
-		return nil, false, newHTTPError(http.StatusNotFound, "直链不存在或已过期")
-	}
-	return updated, reached, nil
+	return updated, reached, file, nil
 }
 
 // dispatchClipResponse mirrors `_dispatch_clip_response`.
-func (a *App) dispatchClipResponse(w http.ResponseWriter, r *http.Request, clip *models.Clip, reached bool, raw bool) {
+func (a *App) dispatchClipResponse(w http.ResponseWriter, r *http.Request, clip *models.Clip, reached bool, raw bool, file *os.File) {
 	switch {
 	case clip.Type == models.ClipTypeText:
 		if raw {
@@ -542,14 +575,11 @@ func (a *App) dispatchClipResponse(w http.ResponseWriter, r *http.Request, clip 
 		}
 	case clip.StoredFile != nil:
 		filePath := clip.StoredFile.Path
-		if !fileExists(filePath) {
-			if _, err := a.Repo.DeleteClip(clip.ID, clip.EnvironmentID); err != nil {
-				a.logger.Printf("ERROR:    unable to drop clip %s: %v", clip.ID, err)
-			}
+		if file == nil {
 			writeError(w, newHTTPError(http.StatusGone, "文件已丢失"))
 			return
 		}
-		if err := writeFileResponse(w, r, filePath, clip.StoredFile.Mime, clip.StoredFile.Name); err != nil {
+		if err := writeOpenFileResponse(w, r, file, clip.StoredFile.Mime, clip.StoredFile.Name); err != nil {
 			a.logger.Printf("ERROR:    unable to stream %s: %v", filePath, err)
 			writeError(w, newHTTPError(http.StatusGone, "文件已丢失"))
 			return

@@ -142,11 +142,7 @@ func TestLedgerInvariantAcrossEveryTransition(t *testing.T) {
 		run  func()
 		hold int64
 	}{
-		{"after init reservation", func() {
-			if err := repo.ReserveUploadQuota(session.FileSize, 0); err != nil {
-				t.Fatalf("reserve: %v", err)
-			}
-		}, 2048},
+		{"after atomic init reservation", func() {}, 2048},
 		{"after first chunk", func() {
 			if err := repo.MarkChunkReceived(session.ID, 0, 1024); err != nil {
 				t.Fatalf("mark chunk 0: %v", err)

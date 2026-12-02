@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -11,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pixia1234/super-clipboard/backend/internal/apperr"
-	"github.com/pixia1234/super-clipboard/backend/internal/models"
 	"github.com/pixia1234/super-clipboard/backend/internal/repository"
 	"github.com/pixia1234/super-clipboard/backend/internal/schemas"
 	"github.com/pixia1234/super-clipboard/backend/internal/storage"
@@ -31,17 +32,10 @@ import (
 //     range is known too, so PUT writes its bytes directly into that range with
 //     WriteAt and COMPLETE has nothing to merge -- no temp copy, no double disk
 //     usage, no blocking assembly step.
-//   - A chunk is "received" exactly when its receipt row is committed in
-//     upload_chunks; the database is the only source of truth for progress. The
-//     receipt is written AFTER the bytes were written and fsynced, so a crash can
-//     only under-report progress (the client re-sends that range), never
-//     over-report it.
-//   - Every chunk but the last one must carry exactly chunkSize bytes (the last
-//     one carries the remainder); any other payload size is refused with a
-//     parameter error before/while writing, so a range can never be half-filled
-//     and then marked complete.
-//   - No global lock is held during file IO (see repository docs), and chunk
-//     ranges are disjoint, so parallel PUTs of one upload are safe.
+//   - A receipt is invalidated before overwrite, then published only after
+//     the new range is synced. A shared lifecycle lock plus an exclusive chunk
+//     lock covers the protocol; COMPLETE and cleanup take lifecycle exclusively.
+//   - Independent uploads and independent ranges do not share slow I/O locks.
 // ---------------------------------------------------------------------------
 
 func uploadIDFromRequest(r *http.Request) string {
@@ -53,7 +47,7 @@ func uploadIDFromRequest(r *http.Request) string {
 }
 
 // expireUploadNow deletes an expired session (DB under short lock, file outside)
-// and reports whether a row was actually removed.
+// under the caller's exclusive lifecycle guard.
 func (a *App) expireUploadNow(session *repository.UploadSession) {
 	if session == nil {
 		return
@@ -63,53 +57,76 @@ func (a *App) expireUploadNow(session *repository.UploadSession) {
 		// Already gone or completed-with-clip: nothing to do.
 		return
 	}
-	// An aborted session never owns a clip, so its pre-allocated file is orphan.
+	// Historical split commits may still own a clip; recheck actual references.
 	if aborted.StagedPath != "" && aborted.ClipID == "" {
-		_ = storage.RemoveUploadFile(aborted.StagedPath)
+		if err := a.removeUnreferencedFile(aborted.StagedPath); err != nil {
+			a.logger.Printf("WARN:    unable to remove expired upload file: %v", err)
+		}
 	}
 }
 
-// loadActiveUpload loads the session, handling 404/410 mapping.
-// When expired it synchronously purges (rollback) and returns ok=false with
-// expired=true so handlers can emit 410.
-func (a *App) loadActiveUpload(w http.ResponseWriter, uploadID string) (session *repository.UploadSession, received []int, ok bool, expired bool) {
+// loadUploadState reads no progress indices. Callers hold lifecycle protection;
+// only exclusive callers may synchronously clean an expired session.
+func (a *App) loadUploadState(w http.ResponseWriter, uploadID string) (*repository.UploadSession, bool, bool) {
 	trimmed := strings.TrimSpace(uploadID)
 	if trimmed == "" {
 		writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
-		return nil, nil, false, false
+		return nil, false, false
 	}
-	s, r, err := a.Repo.GetUploadSessionWithChunks(trimmed)
+	s, err := a.Repo.GetUploadSession(trimmed)
 	if err != nil {
 		writeError(w, err)
-		return nil, nil, false, false
+		return nil, false, false
 	}
 	if s == nil {
 		writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
-		return nil, nil, false, false
+		return nil, false, false
 	}
-	// Expiry only ends the *resume* window. A completed session is a pure
-	// idempotency record (see UploadSession.AcceptsReplay): its row may outlive
-	// expires_at until the cleanup worker drops it, and in that window a retry
-	// must still get the original answer instead of a 410 that would make the
-	// client upload the file again.
+	// Completed rows remain replayable until actually purged. Expiry only
+	// closes the resume window of an unfinished upload.
 	if !s.AcceptsReplay(time.Now().UTC().Unix()) {
-		a.expireUploadNow(s)
 		writeError(w, newHTTPError(http.StatusGone, "上传会话已过期，请重新上传"))
-		return nil, nil, false, true
+		return nil, false, true
 	}
-	return s, r, true, false
+	return s, true, false
 }
 
 // ensureUploadStorage guarantees the session's byte container exists with the
-// exact declared length. It reports recreated=true when the file had to be
-// created/resized, which invalidates every receipt: the caller must drop them
-// because the byte ranges they describe are gone (the DB is the single source of
-// truth, so a stale receipt would be read as "this range is on disk").
-func (a *App) ensureUploadStorage(session *repository.UploadSession) (recreated bool, err error) {
+// exact declared length under exclusive lifecycle ownership. Clear receipts
+// before changing the container, and never rebuild a clip-owned path.
+func (a *App) ensureUploadStorage(session *repository.UploadSession) (bool, error) {
 	if session == nil || session.StagedPath == "" {
 		return false, errors.New("upload session has no storage path")
 	}
-	return storage.EnsureFileSize(session.StagedPath, session.FileSize)
+	unlock, err := a.uploadLocks.acquire(context.Background(), pathKey(session.StagedPath), true, false, nil)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	owned, err := a.Repo.IsClipFile(session.StagedPath)
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		return false, repository.ErrUploadFileOwned
+	}
+	size, exists, err := storage.VerifyFileSize(session.StagedPath)
+	if err != nil {
+		return false, err
+	}
+	if exists && size == session.FileSize {
+		return false, nil
+	}
+	// Clearing after truncate would leave a crash window with stale receipts.
+	if err := a.Repo.ClearChunkReceipts(session.ID); err != nil {
+		return false, err
+	}
+	if exists {
+		err = storage.ResetFile(session.StagedPath, session.FileSize)
+	} else {
+		err = storage.CreateUploadFile(session.StagedPath, session.FileSize)
+	}
+	return err == nil, err
 }
 
 // allChunkIndices returns [0, totalChunks) as a list (used when the whole upload
@@ -173,7 +190,7 @@ func (a *App) preallocateUploadFile(path string, size int64) error {
 	if a.preallocateUploadFn != nil {
 		return a.preallocateUploadFn(path, size)
 	}
-	return storage.PreallocateFile(path, size)
+	return storage.CreateUploadFile(path, size)
 }
 
 // checkDiskWatermark renders a typed 507 when the storage volume dropped below
@@ -228,6 +245,14 @@ func (a *App) handleInitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	initUnlock := func() {}
+	if req.RequestID != "" {
+		initUnlock, err = a.uploadLocks.acquire(r.Context(), "init:"+strings.TrimSpace(req.EnvironmentID)+"\x00"+strings.TrimSpace(req.RequestID), true, false, nil)
+		if err != nil {
+			return
+		}
+		defer initUnlock()
+	}
 	// Idempotent replay: an existing live session for (env, requestId) is
 	// returned as-is (200 + its receivedChunks). Highly desired: network retry
 	// of init never allocates a second file or leaks a session row.
@@ -238,20 +263,27 @@ func (a *App) handleInitUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing != nil {
+			unlock, lockErr := a.uploadLocks.acquire(r.Context(), "session:"+existing.ID, true, false, nil)
+			if lockErr != nil {
+				return
+			}
+			defer unlock()
+			existing, err = a.Repo.GetUploadSession(existing.ID)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			if existing == nil {
+				writeError(w, newHTTPError(http.StatusConflict, "上传会话已更新，请重试"))
+				return
+			}
 			// Ignore expires_at for a finished session: it is replayable until
 			// its row is actually purged, so a retried init can never open a
 			// second session (and a second clip) for the same requestId.
 			if existing.AcceptsReplay(time.Now().UTC().Unix()) {
-				received, listErr := a.Repo.ListReceivedChunks(existing.ID)
-				if listErr != nil || received == nil {
-					received = []int{}
-				}
-				writeJSON(w, http.StatusOK, schemas.UploadInitResponse{
-					UploadID: existing.ID, ChunkSize: existing.ChunkSize, TotalChunks: existing.TotalChunks,
-					FileSize: existing.FileSize, Filename: existing.Filename, MimeType: existing.MimeType,
-					ExpiresAt: toMillis(existing.ExpiresAt), Status: existing.Status,
-					ReceivedChunks: received,
-				})
+				unlock()
+				initUnlock()
+				a.writeUploadInit(w, existing, http.StatusOK)
 				return
 			}
 			// Expired key: purge row AND file so a fresh session can reuse the
@@ -297,124 +329,118 @@ func (a *App) handleInitUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// ---- Global storage gates. Fixed order: live-session cap, then quota
-	// reservation (atomic CAS in the DB), then the free-disk watermark. All of
-	// them run before the session row exists, so a refusal leaves nothing
-	// behind: no session, no file, no dangling reservation.
-	//
-	// The cap counts every session that still holds a reservation
-	// (quota_released = 0: `active` AND `completing`), because that is the
-	// resource it protects. Counting `status = 'active'` only would let a
-	// `completing` session slip out of the cap while it still keeps its slot in
-	// the ledger -- exactly the mismatch between "active" and "holds quota" that
-	// this file must not reintroduce.
-	quotaLimit := a.Settings.EffectiveUploadQuota()
-	sessionLimit := a.Settings.EffectiveMaxActiveUploadSessions()
-	if sessionLimit > 0 {
-		holding, err := a.Repo.CountUploadSessionsHoldingQuota()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		if holding >= int64(sessionLimit) {
-			writeError(w, apperr.NewStorageError(apperr.StorageCodeSessionLimit,
-				"活动上传会话数已达上限：%d / %d，请完成或取消进行中的上传后重试", holding, sessionLimit))
-			return
+	// Probe outside repository locks. The transaction preserves cap -> quota ->
+	// watermark error priority and rechecks idempotency before all three gates.
+	var diskErr error
+	if min := a.Settings.EffectiveMinFreeDiskBytes(); min > 0 {
+		free, probeErr := a.freeDiskSpace(a.Settings.FileStorageDir)
+		if probeErr != nil {
+			a.logger.Printf("WARN:    unable to read free disk space: %v", probeErr)
+		} else {
+			diskErr = repository.CheckDiskWatermark(free, min)
 		}
 	}
-
-	if err := a.Repo.ReserveUploadQuota(req.FileSize, quotaLimit); err != nil {
-		writeError(w, err)
-		return
-	}
-	// Until a session row owns the reservation it is ours to give back.
-	reservationHeld := true
-	releaseReservation := func() {
-		if !reservationHeld {
-			return
-		}
-		reservationHeld = false
-		if _, err := a.Repo.CompensateUploadQuota(req.FileSize); err != nil {
-			a.logger.Printf("ERROR:    unable to roll back %d byte upload quota reservation: %v", req.FileSize, err)
-		}
-	}
-	defer releaseReservation() // safety net for every early return below
-
-	if !a.checkDiskWatermark(w) {
-		releaseReservation()
-		return
-	}
-
-	chunkSize := a.Settings.EffectiveChunkSize()
-	ttl := a.Settings.EffectiveUploadTTL()
-	// The byte container path is decided BEFORE the insert: it is the final clip
-	// path, so the row and the file are born together and never need a rename.
-	_, finalPath := storage.FinalStoragePath(a.Settings.FileStorageDir, req.Filename, req.MimeType)
-	session, created, err := a.Repo.CreateOrGetUploadSession(repository.CreateUploadSessionParams{
-		Filename: req.Filename, FileSize: req.FileSize, MimeType: req.MimeType,
-		EnvironmentID: req.EnvironmentID, RequestID: req.RequestID,
-		ChunkSize: chunkSize, TTLSeconds: ttl,
-		ClipExpiresAt:    req.ExpiresAt,
-		ClipMaxDownloads: req.MaxDownloads, ClipAccessCode: req.AccessCode,
-		ClipAccessToken: req.AccessToken,
-		StagedPath:      finalPath,
-	})
+	id := uuid.NewString()
+	unlock, err := a.uploadLocks.acquire(r.Context(), "session:"+id, true, false, nil)
 	if err != nil {
-		releaseReservation()
-		// The idempotency key is still held by a session we cannot purge yet
-		// (expired mid-complete): surface a retryable conflict instead of a 200
-		// carrying an uploadId that can only fail.
-		var unavailable *repository.SessionUnavailableError
-		if errors.As(err, &unavailable) {
-			writeError(w, newHTTPError(http.StatusConflict, "上一个上传会话仍在处理中，请稍后重试"))
+		return
+	}
+	defer unlock()
+	for attempt := 0; attempt < storage.FileCreateAttempts; attempt++ {
+		_, path := storage.FinalStoragePathAt(a.Settings.FileStorageDir, req.Filename, req.MimeType, time.Now().UTC().Add(time.Duration(attempt)*time.Microsecond))
+		pathUnlock, err := a.uploadLocks.acquire(r.Context(), pathKey(path), true, false, nil)
+		if err != nil {
 			return
 		}
+		session, created, err := a.Repo.CreateOrGetUploadSessionWithQuota(repository.CreateUploadSessionParams{
+			ID: id, Filename: req.Filename, FileSize: req.FileSize, MimeType: req.MimeType,
+			EnvironmentID: req.EnvironmentID, RequestID: req.RequestID, StagedPath: path,
+			ChunkSize: a.Settings.EffectiveChunkSize(), TTLSeconds: a.Settings.EffectiveUploadTTL(),
+			ClipExpiresAt: req.ExpiresAt, ClipMaxDownloads: req.MaxDownloads,
+			ClipAccessCode: req.AccessCode, ClipAccessToken: req.AccessToken,
+		}, a.Settings.EffectiveUploadQuota(), a.Settings.EffectiveMaxActiveUploadSessions(), diskErr)
+		if err != nil {
+			fresh, readErr := a.Repo.GetUploadSession(id)
+			if readErr != nil {
+				pathUnlock()
+				writeError(w, readErr)
+				return
+			}
+			if fresh != nil && fresh.StagedPath == path {
+				session, created, err = fresh, true, nil
+			}
+		}
+		if err != nil {
+			pathUnlock()
+			var unavailable *repository.SessionUnavailableError
+			if errors.As(err, &unavailable) {
+				writeError(w, newHTTPError(http.StatusConflict, "上一个上传会话仍在处理中，请稍后重试"))
+			} else {
+				writeError(w, err)
+			}
+			return
+		}
+		if !created {
+			pathUnlock()
+			// Also cover callers that published the normalized DB key after our
+			// fast lookup. Wait for the winning initializer, not just its row.
+			replayUnlock, lockErr := a.uploadLocks.acquire(r.Context(), "session:"+session.ID, true, false, nil)
+			if lockErr != nil {
+				return
+			}
+			defer replayUnlock()
+			fresh, readErr := a.Repo.GetUploadSession(session.ID)
+			if readErr != nil {
+				writeError(w, readErr)
+				return
+			}
+			if fresh == nil || !fresh.AcceptsReplay(time.Now().UTC().Unix()) {
+				writeError(w, newHTTPError(http.StatusConflict, "上传会话已更新，请重试"))
+				return
+			}
+			replayUnlock()
+			unlock()
+			initUnlock()
+			a.writeUploadInit(w, fresh, http.StatusOK)
+			return
+		}
+		createErr := a.preallocateUploadFile(path, session.FileSize)
+		if createErr != nil {
+			_, abortErr := a.Repo.AbortUploadSession(session.ID)
+			pathUnlock()
+			if abortErr != nil {
+				a.logger.Printf("ERROR:    unable to roll back failed init %s: %v", session.ID, abortErr)
+				writeError(w, abortErr)
+				return
+			}
+			// Exclusive creation cleans up only files it actually created.
+			// In particular EEXIST never grants cleanup or truncate rights.
+			if errors.Is(createErr, os.ErrExist) {
+				continue
+			}
+			a.logger.Printf("ERROR:    unable to pre-allocate upload file: %v", createErr)
+			writeError(w, newHTTPError(http.StatusInternalServerError, "无法创建上传文件，请重试"))
+			return
+		}
+		pathUnlock()
+		unlock()
+		initUnlock()
+		a.writeUploadInit(w, session, http.StatusCreated)
+		return
+	}
+	writeError(w, storage.ErrFileCollision)
+}
+
+func (a *App) writeUploadInit(w http.ResponseWriter, session *repository.UploadSession, status int) {
+	received, err := a.Repo.ListReceivedChunks(session.ID)
+	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if created {
-		// The session row owns the reservation from here on; abort, expiry
-		// cleanup and complete success all return it through the idempotent
-		// quota_released CAS. A failed complete rolls back to `active` and keeps
-		// both its bytes and its reservation (terminal transitions only).
-		reservationHeld = false
-	}
-	if !created {
-		// Lost the insert race or an exact-replica row appeared in between: the
-		// winning session already holds a reservation and owns its file, so give
-		// ours back (a replayed init must never reserve twice) and never allocate.
-		releaseReservation()
-		received, listErr := a.Repo.ListReceivedChunks(session.ID)
-		if listErr != nil || received == nil {
-			received = []int{}
-		}
-		writeJSON(w, http.StatusOK, schemas.UploadInitResponse{
-			UploadID: session.ID, ChunkSize: session.ChunkSize, TotalChunks: session.TotalChunks,
-			FileSize: session.FileSize, Filename: session.Filename, MimeType: session.MimeType,
-			ExpiresAt: toMillis(session.ExpiresAt), Status: session.Status,
-			ReceivedChunks: received,
-		})
-		return
-	}
-	// File creation is IO outside the repository lock. On failure roll back the
-	// DB row (which also returns the reservation) so no orphan session remains.
-	if err := a.preallocateUploadFile(finalPath, session.FileSize); err != nil {
-		// The row exists, so the reservation is already owned by a session row:
-		// abort returns it through the quota_released CAS (the deferred
-		// releaseReservation() above must NOT run -- it would decrement twice).
-		if _, abortErr := a.Repo.AbortUploadSession(session.ID); abortErr != nil {
-			a.logger.Printf("ERROR:    unable to roll back session %s after pre-allocation failure: %v", session.ID, abortErr)
-		}
-		_ = storage.RemoveUploadFile(finalPath)
-		a.logger.Printf("ERROR:    unable to pre-allocate upload file %s: %v", finalPath, err)
-		writeError(w, newHTTPError(http.StatusInternalServerError, "无法创建上传文件，请重试"))
-		return
-	}
-	writeJSON(w, http.StatusCreated, schemas.UploadInitResponse{
+	writeJSON(w, status, schemas.UploadInitResponse{
 		UploadID: session.ID, ChunkSize: session.ChunkSize, TotalChunks: session.TotalChunks,
 		FileSize: session.FileSize, Filename: session.Filename, MimeType: session.MimeType,
-		ExpiresAt: toMillis(session.ExpiresAt), Status: session.Status,
-		ReceivedChunks: []int{},
+		ExpiresAt: toMillis(session.ExpiresAt), Status: session.Status, ReceivedChunks: received,
 	})
 }
 
@@ -426,164 +452,257 @@ func (a *App) handleInitUpload(w http.ResponseWriter, r *http.Request) {
 // IO, and a body that delivers a different length is refused while streaming.
 // Only a fully written, fsynced range is recorded in the database.
 func (a *App) handlePutChunk(w http.ResponseWriter, r *http.Request) {
-	uploadID := uploadIDFromRequest(r)
-	indexRaw := routeParam(r, "index")
-	index, err := strconv.Atoi(strings.TrimSpace(indexRaw))
-	if err != nil || index < 0 {
+	uploadID := strings.TrimSpace(uploadIDFromRequest(r))
+	index, err := strconv.Atoi(strings.TrimSpace(routeParam(r, "index")))
+	if uploadID == "" || err != nil || index < 0 {
 		writeError(w, newHTTPError(http.StatusBadRequest, "分片序号无效"))
 		return
 	}
-	session, _, ok, _ := a.loadActiveUpload(w, uploadID)
-	if !ok {
+	progress := r.URL.Query().Get("progress")
+	if progress != "" && progress != "full" && progress != "summary" {
+		writeError(w, newHTTPError(http.StatusBadRequest, "进度模式无效"))
 		return
 	}
-	if session.Status == repository.UploadStatusCompleted {
-		writeError(w, newHTTPError(http.StatusConflict, "上传已完成"))
+	idle, total, global, perUpload := a.Settings.EffectiveUploadLimits()
+	leave, admitted := a.chunkAdmission.enter(uploadID, global, perUpload)
+	if !admitted {
+		writeError(w, &apperr.UploadLimitError{})
 		return
 	}
-	if session.Status == repository.UploadStatusCompleting {
-		writeError(w, newHTTPError(http.StatusConflict, "上传正在完成，请稍后重试"))
+	defer leave()
+	if r.Body == nil {
+		writeError(w, newHTTPError(http.StatusBadRequest, "分片内容缺失"))
 		return
 	}
-	if session.TotalChunks == 0 {
-		writeError(w, newHTTPError(http.StatusBadRequest, "空文件无需上传分片，请直接完成"))
-		return
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(total)*time.Second)
+	defer cancel()
+	body, finishBody := startChunkBody(ctx, w, r.Body, time.Duration(idle)*time.Second, time.Duration(total)*time.Second)
+	defer finishBody()
+
+	// Rebuilds require exclusive lifecycle ownership. Never upgrade from a
+	// shared permit: release, acquire exclusively, re-read, repair, then retry.
+	var session *repository.UploadSession
+	var release func()
+	for {
+		release, err = a.uploadLocks.acquire(ctx, "session:"+uploadID, false, false, cancel)
+		if err != nil {
+			a.writeChunkIOError(w, err)
+			return
+		}
+		var ok bool
+		session, ok, _ = a.loadUploadState(w, uploadID)
+		if !ok {
+			release()
+			return
+		}
+		if session.Status != repository.UploadStatusActive {
+			release()
+			writeError(w, newHTTPError(http.StatusConflict, "上传已完成或正在完成"))
+			return
+		}
+		if index >= session.TotalChunks || session.StagedPath == "" {
+			release()
+			writeError(w, newHTTPError(http.StatusBadRequest, "分片序号超出范围或上传缺少文件路径"))
+			return
+		}
+		size, exists, statErr := storage.VerifyFileSize(session.StagedPath)
+		if statErr != nil {
+			release()
+			writeError(w, statErr)
+			return
+		}
+		if exists && size == session.FileSize {
+			break
+		}
+		release()
+		exclusive, lockErr := a.uploadLocks.acquire(ctx, "session:"+uploadID, true, false, nil)
+		if lockErr != nil {
+			a.writeChunkIOError(w, lockErr)
+			return
+		}
+		fresh, ok, _ := a.loadUploadState(w, uploadID)
+		if !ok {
+			exclusive()
+			return
+		}
+		if fresh.Status != repository.UploadStatusActive {
+			exclusive()
+			writeError(w, newHTTPError(http.StatusConflict, "上传已完成或正在完成"))
+			return
+		}
+		_, repairErr := a.ensureUploadStorage(fresh)
+		exclusive()
+		if repairErr != nil {
+			a.writeChunkIOError(w, repairErr)
+			return
+		}
 	}
-	if index >= session.TotalChunks {
-		writeError(w, newHTTPError(http.StatusBadRequest, "分片序号超出范围"))
-		return
-	}
-	if session.StagedPath == "" {
-		// Only rows written by an older (pre-allocated) version: they have no
-		// container, so they cannot be resumed -- ask for a fresh upload.
-		writeError(w, newHTTPError(http.StatusBadRequest, "上传会话缺少文件路径，请重新上传"))
-		return
-	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	expected, _ := session.ExpectedChunkSize(index)
 	offset, _ := session.ChunkOffset(index)
-	// Size contract: every chunk but the last one is exactly chunkSize bytes,
-	// the last one is the remainder. A declared length that disagrees is a
-	// parameter error -> refuse before touching the file.
 	if r.ContentLength > expected {
 		writeError(w, newHTTPError(http.StatusRequestEntityTooLarge, "分片体积超过限制"))
 		return
 	}
 	if r.ContentLength >= 0 && r.ContentLength != expected {
-		writeError(w, newHTTPError(http.StatusBadRequest,
-			fmt.Sprintf("分片大小不匹配：第 %d 块应为 %d 字节，实际声明 %d 字节", index, expected, r.ContentLength)))
+		writeError(w, newHTTPError(http.StatusBadRequest, "分片大小不匹配，请重传该分片"))
 		return
 	}
-	if r.Body == nil {
-		writeError(w, newHTTPError(http.StatusBadRequest, "分片内容缺失"))
-		return
-	}
-	// Disk watermark: never stream bytes onto a volume below the free-space
-	// floor. Checked before the first byte is written so nothing lands on disk.
 	if !a.checkDiskWatermark(w) {
 		return
 	}
-	// Self-heal a lost/resized container: recreate the file and drop receipts,
-	// because the ranges they describe no longer exist.
-	recreated, err := a.ensureUploadStorage(session)
+	chunkUnlock, err := a.uploadLocks.acquire(ctx, fmt.Sprintf("chunk:%s/%d", session.ID, index), true, false, nil)
 	if err != nil {
-		a.logger.Printf("ERROR:    unable to prepare upload file %s: %v", session.StagedPath, err)
-		writeError(w, newHTTPError(http.StatusInternalServerError, "分片存储失败，请重试"))
+		a.writeChunkIOError(w, err)
 		return
 	}
-	if recreated {
-		if fresh, _ := a.Repo.GetUploadSession(session.ID); fresh == nil {
-			_ = storage.RemoveUploadFile(session.StagedPath)
-			writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
-			return
+	defer func() {
+		if chunkUnlock != nil {
+			chunkUnlock()
 		}
-		if err := a.Repo.ClearChunkReceipts(session.ID); err != nil {
-			a.logger.Printf("ERROR:    unable to reset chunk receipts for %s: %v", session.ID, err)
-			writeError(w, err)
-			return
-		}
-		a.logger.Printf("WARN:    upload file %s was missing/unsized; re-created and all receipts cleared", session.StagedPath)
-	}
-	// Stream into the byte range (no global lock, ranges are disjoint). Client
-	// cancellation surfaces as a read error: the range stays unrecorded, so the
-	// session remains resumable.
-	defer r.Body.Close()
-	written, err := storage.WriteChunkRange(session.StagedPath, offset, expected, r.Body)
+	}()
+	pathUnlock, err := a.uploadLocks.acquire(ctx, pathKey(session.StagedPath), false, false, nil)
 	if err != nil {
-		if errors.Is(err, storage.ErrChunkTooLarge) {
-			writeError(w, newHTTPError(http.StatusRequestEntityTooLarge, "分片体积超过限制"))
-			return
+		a.writeChunkIOError(w, err)
+		return
+	}
+	defer func() {
+		if pathUnlock != nil {
+			pathUnlock()
 		}
-		if r.Context().Err() != nil {
-			// Client went away; nothing to render (connection dead).
-			return
+	}()
+	if err := ctx.Err(); err != nil {
+		a.writeChunkIOError(w, err)
+		return
+	}
+	if err := a.Repo.PrepareChunkWrite(session.ID, index, expected); err != nil {
+		a.writeChunkIOError(w, err)
+		return
+	}
+	writeChunk := a.writeChunkFn
+	if writeChunk == nil {
+		writeChunk = storage.WriteChunkRange
+	}
+	written, err := writeChunk(session.StagedPath, offset, expected, body)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
 		}
-		a.logger.Printf("ERROR:    unable to store chunk %s/%d: %v", session.ID, index, err)
-		writeError(w, newHTTPError(http.StatusInternalServerError, "分片存储失败，请重试"))
+		a.writeChunkIOError(w, err)
 		return
 	}
 	if written != expected {
-		// Truncated body: the range is incomplete, so it must NOT be recorded.
-		// Any older receipt for this index is dropped as well, because this
-		// attempt may have overwritten part of a previously good range.
-		if err := a.Repo.DeleteChunkReceipt(session.ID, index); err != nil {
-			a.logger.Printf("ERROR:    unable to drop partial receipt %s/%d: %v", session.ID, index, err)
-		}
-		writeError(w, newHTTPError(http.StatusBadRequest,
-			fmt.Sprintf("分片大小不匹配：第 %d 块应为 %d 字节，实际收到 %d 字节，请重传该分片", index, expected, written)))
+		writeError(w, newHTTPError(http.StatusBadRequest, fmt.Sprintf("分片大小不匹配：第 %d 块应为 %d 字节，实际收到 %d 字节，请重传该分片", index, expected, written)))
 		return
 	}
-	// The range is complete: make it durable, then publish the receipt.
-	if err := storage.FlushFile(session.StagedPath); err != nil {
-		a.logger.Printf("ERROR:    unable to flush upload file %s: %v", session.StagedPath, err)
-		writeError(w, newHTTPError(http.StatusInternalServerError, "分片存储失败，请重试"))
+	if err := ctx.Err(); err != nil {
+		a.writeChunkIOError(w, err)
 		return
 	}
 	if err := a.Repo.MarkChunkReceived(session.ID, index, written); err != nil {
-		// The chunk cannot be recorded honestly: undo the range and let the
-		// client retry instead of reporting a success the DB does not know.
-		if err := a.Repo.DeleteChunkReceipt(session.ID, index); err != nil {
-			a.logger.Printf("ERROR:    unable to drop unrecorded receipt %s/%d: %v", session.ID, index, err)
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			if recreated {
-				// The container was created by this request and nothing owns it.
-				_ = storage.RemoveUploadFile(session.StagedPath)
-			}
-			writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
+		// Bytes are synced. Resolve an uncertain commit, never blindly delete.
+		size, exists, readErr := a.Repo.ChunkReceipt(session.ID, index)
+		if readErr != nil {
+			writeError(w, readErr)
 			return
 		}
-		if errors.Is(err, repository.ErrUploadAlreadyCompleted) {
-			writeError(w, newHTTPError(http.StatusConflict, "上传已完成"))
+		if !exists || size != expected {
+			a.logger.Printf("ERROR:    unable to record chunk %s/%d: %v", session.ID, index, err)
+			a.writeChunkIOError(w, err)
 			return
 		}
-		var mismatch *repository.ChunkSizeMismatchError
-		if errors.As(err, &mismatch) {
-			writeError(w, newHTTPError(http.StatusBadRequest, "分片大小不匹配，请重传该分片"))
+	}
+	finishWrites := func() {
+		pathUnlock()
+		pathUnlock = nil
+		chunkUnlock()
+		chunkUnlock = nil
+		release()
+		release = nil
+	}
+	if progress == "summary" {
+		count, err := a.Repo.CountReceivedChunks(session.ID)
+		if err != nil {
+			writeError(w, err)
 			return
 		}
-		a.logger.Printf("ERROR:    unable to record chunk %s/%d: %v", session.ID, index, err)
-		writeError(w, err)
+		finishWrites()
+		writeJSON(w, http.StatusOK, schemas.UploadChunkSummaryResponse{
+			Progress: "summary", UploadID: session.ID, Index: index,
+			ReceivedCount: count, TotalChunks: session.TotalChunks, Complete: count == session.TotalChunks,
+		})
 		return
 	}
-	// Re-read for an accurate progress response (cheap indexed read).
 	updated, err := a.Repo.ListReceivedChunks(session.ID)
 	if err != nil {
-		a.logger.Printf("ERROR:    unable to list received chunks for %s: %v", session.ID, err)
 		writeError(w, err)
 		return
 	}
+	finishWrites()
 	writeJSON(w, http.StatusOK, schemas.UploadChunkResponse{
 		UploadID: session.ID, Index: index, ReceivedCount: len(updated),
-		TotalChunks: session.TotalChunks, ReceivedChunks: updated,
-		Complete: len(updated) >= session.TotalChunks,
+		TotalChunks: session.TotalChunks, ReceivedChunks: updated, Complete: len(updated) == session.TotalChunks,
 	})
+}
+
+func (a *App) writeChunkIOError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, storage.ErrChunkTooLarge):
+		writeError(w, newHTTPError(http.StatusRequestEntityTooLarge, "分片体积超过限制"))
+	case errors.Is(err, context.DeadlineExceeded), isChunkTimeout(err):
+		a.logger.Printf("WARN:    upload body timed out")
+		writeError(w, newHTTPError(http.StatusRequestTimeout, "上传读取超时，请重试"))
+	case errors.Is(err, context.Canceled):
+		writeError(w, newHTTPError(http.StatusConflict, "上传已取消，请重新查询会话"))
+	case errors.Is(err, repository.ErrUploadAlreadyCompleted), errors.Is(err, repository.ErrUploadFileOwned):
+		writeError(w, newHTTPError(http.StatusConflict, "上传已完成或文件已交付"))
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
+	default:
+		var expired *repository.SessionExpiredError
+		if errors.As(err, &expired) {
+			writeError(w, newHTTPError(http.StatusGone, "上传会话已过期，请重新上传"))
+			return
+		}
+		writeError(w, err)
+	}
 }
 
 // GET /api/uploads/{id} -- resume info. The response is computed from the
 // database alone: upload_chunks is the single source of truth for progress.
 func (a *App) handleGetUpload(w http.ResponseWriter, r *http.Request) {
-	uploadID := uploadIDFromRequest(r)
-	session, received, ok, _ := a.loadActiveUpload(w, uploadID)
+	uploadID := strings.TrimSpace(uploadIDFromRequest(r))
+	unlock, err := a.uploadLocks.acquire(r.Context(), "session:"+uploadID, false, false, nil)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	session, ok, expired := a.loadUploadState(w, uploadID)
+	if expired {
+		// A resume query must not wait for active body reads. Upgrade only
+		// for destructive expiration, after releasing the shared permit.
+		unlock()
+		cleanupUnlock, lockErr := a.uploadLocks.acquire(r.Context(), "session:"+uploadID, true, true, nil)
+		if lockErr != nil {
+			return
+		}
+		defer cleanupUnlock()
+		if s, readErr := a.Repo.GetUploadSession(uploadID); readErr == nil && s != nil && !s.AcceptsReplay(time.Now().UTC().Unix()) {
+			a.expireUploadNow(s)
+		}
+	}
+	var received []int
+	if ok {
+		received, err = a.Repo.ListReceivedChunks(uploadID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	if !ok {
 		return
 	}
@@ -594,6 +713,7 @@ func (a *App) handleGetUpload(w http.ResponseWriter, r *http.Request) {
 	if received == nil {
 		received = []int{}
 	}
+	unlock()
 	writeJSON(w, http.StatusOK, schemas.UploadInfoResponse{
 		UploadID: session.ID, Filename: session.Filename, FileSize: session.FileSize,
 		MimeType: session.MimeType, ChunkSize: session.ChunkSize, TotalChunks: session.TotalChunks,
@@ -610,6 +730,11 @@ func (a *App) handleAbortUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
 		return
 	}
+	unlock, err := a.uploadLocks.acquire(r.Context(), "session:"+uploadID, true, true, nil)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	session, err := a.Repo.AbortUploadSession(uploadID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -629,11 +754,12 @@ func (a *App) handleAbortUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	// File deletion happens outside the lock. A completed session (which always
-	// owns a clip) is rejected above, so the pre-allocated file belongs to an
-	// aborted upload and is always safe to delete.
+	// The repository lock is released, but lifecycle ownership is retained.
+	// Recheck references even for historical rows with an empty clip_id.
 	if session.StagedPath != "" && session.ClipID == "" {
-		_ = storage.RemoveUploadFile(session.StagedPath)
+		if err := a.removeUnreferencedFile(session.StagedPath); err != nil {
+			a.logger.Printf("WARN:    unable to remove upload file: %v", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, schemas.DeleteResponse{OK: true})
 }
@@ -665,6 +791,11 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock, lockErr := a.uploadLocks.acquire(r.Context(), "session:"+uploadID, true, false, nil)
+	if lockErr != nil {
+		return
+	}
+	defer unlock()
 	// Fast path: already completed -> idempotent replay (covers "response lost"
 	// after a successful complete; client retry must not create a 2nd clip).
 	if existing, _ := a.Repo.GetUploadSession(uploadID); existing != nil && existing.Status == repository.UploadStatusCompleted {
@@ -672,8 +803,13 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session, _, ok, _ := a.loadActiveUpload(w, uploadID)
+	session, ok, expired := a.loadUploadState(w, uploadID)
 	if !ok {
+		if expired {
+			if s, _ := a.Repo.GetUploadSession(uploadID); s != nil {
+				a.expireUploadNow(s)
+			}
+		}
 		return
 	}
 	if session.Status == repository.UploadStatusCompleted {
@@ -708,22 +844,14 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	recreated, err := a.ensureUploadStorage(session)
 	if err != nil {
 		a.logger.Printf("ERROR:    unable to verify upload file %s: %v", session.StagedPath, err)
-		writeError(w, newHTTPError(http.StatusInternalServerError, "文件校验失败，请重试"))
+		if errors.Is(err, repository.ErrUploadFileOwned) {
+			a.writeChunkIOError(w, err)
+		} else {
+			writeError(w, newHTTPError(http.StatusInternalServerError, "文件校验失败，请重试"))
+		}
 		return
 	}
 	if recreated {
-		// DELETE/expiry remove the row BEFORE the file, so a missing file with a
-		// live row means real disk loss; a missing row means the session is gone.
-		if fresh, _ := a.Repo.GetUploadSession(uploadID); fresh == nil {
-			_ = storage.RemoveUploadFile(session.StagedPath)
-			writeError(w, newHTTPError(http.StatusNotFound, "上传会话不存在"))
-			return
-		}
-		if err := a.Repo.ClearChunkReceipts(session.ID); err != nil {
-			a.logger.Printf("ERROR:    unable to reset chunk receipts for %s: %v", session.ID, err)
-			writeError(w, err)
-			return
-		}
 		a.logger.Printf("WARN:    upload file %s was missing/unsized; all receipts cleared for %s", session.StagedPath, session.ID)
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
 			"detail":  "上传文件已丢失，请重新上传全部分片",
@@ -734,7 +862,7 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 
 	// Flip active->completing (short lock, pure concurrency guard: there is no
 	// long IO to protect anymore) and verify every chunk has a receipt.
-	completing, _, err := a.Repo.TryBeginComplete(uploadID)
+	_, _, err = a.Repo.TryBeginComplete(uploadID)
 	if err != nil {
 		a.writeCompleteTransitionError(w, err)
 		return
@@ -746,65 +874,25 @@ func (a *App) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	// uploading): such a failure rolls the session back to active -- receipts and
 	// bytes untouched, so the client can retry or abort -- and the typed error
 	// (409 conflict / 400 value error) is surfaced.
-	clip, err := a.createClipFromCompletedUpload(session, completing)
+	clip, err := a.Repo.CompleteUploadWithClip(uploadID)
 	if err != nil {
+		// Resolve an uncertain commit by upload ID before changing anything.
+		fresh, readErr := a.Repo.GetUploadSession(uploadID)
+		if readErr != nil {
+			writeError(w, readErr)
+			return
+		}
+		if fresh != nil && fresh.Status == repository.UploadStatusCompleted {
+			a.replayCompletedUpload(w, r, fresh)
+			return
+		}
 		if _, failErr := a.Repo.FailComplete(uploadID); failErr != nil {
 			a.logger.Printf("ERROR:    unable to roll back complete for %s: %v", uploadID, failErr)
 		}
 		a.writeClipCreationError(w, err)
 		return
 	}
-	completed, err := a.Repo.CompleteUploadSession(uploadID, clip.ID)
-	if err != nil {
-		// The session row disappeared between the flip and the commit: DELETE
-		// won the race, or the expiry purge reclaimed an expired row.
-		//
-		// The clip we just inserted is the only thing that still points at the
-		// bytes, so its file must win the other way round as well: if the purge
-		// unlinked the container (it had no clip_id at the time it ran), the clip
-		// we just wrote would dangle. Detect that and undo the clip row (which
-		// also returns its stored-bytes charge) instead of publishing a clip that
-		// can never be downloaded. When the file is still there, keep the clip --
-		// never delete user data -- and surface it as the success it is.
-		if a.rollbackDanglingClip(clip) {
-			a.logger.Printf("ERROR:    complete for %s lost its file to the expiry purge; clip %s rolled back",
-				uploadID, clip.ID)
-			writeError(w, newHTTPError(http.StatusConflict, "上传会话已失效，文件已被清理，请重新上传"))
-			return
-		}
-		a.logger.Printf("ERROR:    complete commit raced abort for %s (clip %s kept): %v", uploadID, clip.ID, err)
-		writeJSON(w, http.StatusCreated, schemas.ClipFromModel(clip, utils.BuildBaseURL(r)))
-		return
-	}
-	_ = completed
 	writeJSON(w, http.StatusCreated, schemas.ClipFromModel(clip, utils.BuildBaseURL(r)))
-}
-
-// rollbackDanglingClip deletes a clip whose byte container vanished underneath
-// the COMPLETE sequence and reports whether it did.
-//
-// COMPLETE inserts the clip row (pointing at the already-final container) before
-// flipping the session to `completed`. If the expiry purge reclaimed that very
-// session in between -- it only does so once the row outlived the purge grace
-// window and no clip referenced its path yet -- it unlinked the container as
-// well, so the clip we just wrote would dangle forever. Publishing it would be a
-// 201 for a download that can only 404; rolling the row back (which also returns
-// the stored-bytes charge) lets the client upload again instead.
-//
-// A missing file is only ever acted on, never guessed at: a stat error means
-// "unknown", and unknown keeps the clip (never delete user data).
-func (a *App) rollbackDanglingClip(clip *models.Clip) bool {
-	if clip == nil || clip.StoredFile == nil || strings.TrimSpace(clip.StoredFile.Path) == "" {
-		return false
-	}
-	if _, exists, err := storage.VerifyFileSize(clip.StoredFile.Path); err != nil || exists {
-		return false
-	}
-	if _, err := a.Repo.DeleteClip(clip.ID, clip.EnvironmentID); err != nil {
-		a.logger.Printf("ERROR:    unable to roll back dangling clip %s: %v", clip.ID, err)
-		return false
-	}
-	return true
 }
 
 // replayCompletedUpload renders the idempotent result of an already-completed
@@ -866,6 +954,10 @@ func (a *App) writeCompleteTransitionError(w http.ResponseWriter, err error) {
 // expiry, token ownership) before any state change, so a doomed complete never
 // flips the session.
 func (a *App) preValidateCompleteClip(w http.ResponseWriter, r *http.Request, session *repository.UploadSession) bool {
+	if session.FileSize > a.Settings.MaxFileSizeBytes {
+		writeError(w, newHTTPError(http.StatusBadRequest, "文件体积超过限制"))
+		return false
+	}
 	// init requires environmentId, so these two guards only fire for rows
 	// written by a pre-upgrade version. Such a session has no owner and no clip
 	// params, i.e. it can never become a (reachable) clip -> ask for a re-upload
@@ -888,39 +980,16 @@ func (a *App) preValidateCompleteClip(w http.ResponseWriter, r *http.Request, se
 	return true
 }
 
-// createClipFromCompletedUpload inserts the file clip against the session's
-// pre-allocated file, using the params captured on the session at init. There is
-// no "file-only" alternative: this is the only success path of COMPLETE. The file
-// is already at its final path, so no move/copy happens here.
-//
-// It re-checks the invariants that a concurrent upload can break while this
-// session was streaming chunks:
-//   - a token that was re-registered to another environment -> token occupied;
-//   - an accessCode that another completer took  -> 409 conflict (handled
-//     atomically by CreateClip through the UNIQUE index on clips.access_code);
-//   - an expiry that elapsed during the upload   -> value error (400).
-//
-// Callers must roll the session back (FailComplete) on error; the file and the
-// receipts stay valid for a retry.
-func (a *App) createClipFromCompletedUpload(session *repository.UploadSession, completing *repository.UploadSession) (*models.Clip, error) {
-	stored := &models.StoredFile{
-		Name: session.Filename, Size: session.FileSize, Mime: session.MimeType, Path: completing.StagedPath,
-	}
-	if stored.Size > a.Settings.MaxFileSizeBytes {
-		return nil, newHTTPError(http.StatusBadRequest, "文件体积超过限制")
-	}
-	envID := strings.TrimSpace(session.EnvironmentID)
-	if envID == "" {
-		return nil, newHTTPError(http.StatusBadRequest, "上传会话缺少 environmentId，请重新上传")
-	}
-	return a.Repo.CreateClip(repository.CreateClipParams{
-		ClipType: models.ClipTypeFile, ExpiresAtMs: session.ClipExpiresAt,
-		MaxDownloads: session.ClipMaxDownloads, AccessCode: session.ClipAccessCode,
-		AccessToken: session.ClipAccessToken, EnvironmentID: envID, StoredFile: stored,
-	})
-}
-
 func (a *App) writeClipCreationError(w http.ResponseWriter, err error) {
+	var expired *repository.SessionExpiredError
+	if errors.As(err, &expired) {
+		a.writeCompleteTransitionError(w, err)
+		return
+	}
+	if errors.Is(err, repository.ErrUploadFileOwned) {
+		a.writeChunkIOError(w, err)
+		return
+	}
 	var httpErr *apperr.HTTPError
 	if errors.As(err, &httpErr) {
 		writeError(w, httpErr)
@@ -946,90 +1015,52 @@ func (a *App) writeClipCreationError(w http.ResponseWriter, err error) {
 // rows left by a crash, sweeps orphan storage files (and leftovers of the old
 // per-chunk layout). All DB work uses short locks; all file IO runs outside
 // locks. Progress itself needs no reconciliation: upload_chunks is authoritative.
-func (a *App) ReconcileUploadsOnStartup() {
-	now := time.Now().UTC().Unix()
-	// 1) Expired sessions (timeout rollback).
-	if victims, err := a.Repo.PurgeExpiredUploads(now); err != nil {
-		a.logger.Printf("ERROR:    upload expiry purge failed: %v", err)
+func (a *App) ReconcileUploadsOnStartup() error {
+	// Restore any legacy ledger drift before recovering an old split commit.
+	if _, _, err := a.Repo.RecomputeUploadQuota(); err != nil {
+		return err
+	}
+	// Historical split commits must be linked before any expiry/clip purge.
+	if recovered, err := a.Repo.ResetStuckCompleting(); err != nil {
+		a.logger.Printf("ERROR:    upload recovery failed: %v", err)
+		// Do not destructively purge after an incomplete recovery.
+		return err
 	} else {
-		a.deleteUploadVictimFiles(victims)
-		if len(victims) > 0 {
-			a.logger.Printf("INFO:     startup upload purge removed %d expired session(s)", len(victims))
+		for _, entry := range recovered {
+			if entry.Conflict {
+				a.logger.Printf("ERROR:    ambiguous upload ownership: upload=%s path=%s; file protected", entry.UploadID, entry.StagedPath)
+			}
 		}
 	}
-	// 2) `completing` rows stuck by power loss -> back to active. Their file and
-	// receipts are kept (they are exactly what a retried COMPLETE needs).
-	if stuck, err := a.Repo.ResetStuckCompleting(); err != nil {
-		a.logger.Printf("ERROR:    upload completing reset failed: %v", err)
-	} else if len(stuck) > 0 {
-		a.logger.Printf("INFO:     startup upload recovery reset %d interrupted session(s) to active", len(stuck))
-	}
-	// 3) Orphan storage files: everything that neither a live session nor a clip
-	// references (a crash between INSERT and file creation, or manual leftovers).
-	// Legacy per-chunk layout from the previous version is removed as a whole.
-	a.sweepOrphanUploadFiles()
-	// 4) Upload quota ledger: an upgrade from a pre-quota database (or a crash
-	// between "reserve" and "insert") may leave the counter drifting.
+	a.purgeExpiredUploadsPeriodic()
 	a.reconcileUploadQuota()
-	// 5) Stored-clip ledger: an upgrade from a pre-quota database (or a crash
-	// between "charge" and "commit") may leave the saved-bytes counter drifting.
 	a.reconcileClipQuota()
+	return nil
 }
 
-// sweepOrphanUploadFiles deletes storage files no row references, plus any
-// leftovers of the legacy chunk layout (<dir>/uploads/<id>/chunk-XXXXXX and
-// *.part.* temps). It never touches a file that a session or a clip owns, so
-// clip data is safe even if a session row was purged.
+// Candidate enumeration is always followed by a current ownership check under
+// the same per-path guard used by creation and publication.
 func (a *App) sweepOrphanUploadFiles() {
-	referenced, err := a.Repo.ReferencedFilePaths()
-	if err != nil {
-		a.logger.Printf("ERROR:    unable to list referenced storage paths: %v", err)
-		return
-	}
 	names, err := storage.ListStorageFiles(a.Settings.FileStorageDir)
 	if err != nil {
 		a.logger.Printf("ERROR:    unable to list storage dir: %v", err)
 		return
 	}
-	removed := 0
 	for _, name := range names {
-		if strings.Contains(name, ".part.") {
-			// Legacy assembly temp: always orphan (no code path writes them).
-			if err := storage.RemoveUploadFile(filepath.Join(a.Settings.FileStorageDir, name)); err == nil {
-				removed++
-			}
-			continue
-		}
 		path := filepath.Join(a.Settings.FileStorageDir, name)
-		if referenced[path] {
-			continue
-		}
-		if err := storage.RemoveUploadFile(path); err == nil {
-			removed++
+		if err := a.removeUnreferencedFile(path); err != nil {
+			a.logger.Printf("WARN:    unable to sweep file %s: %v", path, err)
 		}
 	}
-	if removed > 0 {
-		a.logger.Printf("INFO:     startup sweep removed %d orphan storage file(s)", removed)
-	}
-	// Legacy per-session chunk directories are useless to this version (a legacy
-	// session has no pre-allocated file and cannot be completed): drop them so an
-	// upgrade does not keep the old bytes forever.
-	legacyDir := storage.LegacyUploadRoot(a.Settings.FileStorageDir)
-	if entries, err := os.ReadDir(legacyDir); err == nil && len(entries) > 0 {
-		if err := os.RemoveAll(legacyDir); err != nil {
-			a.logger.Printf("WARN:     unable to remove legacy chunk dir %s: %v", legacyDir, err)
-		} else {
-			a.logger.Printf("INFO:     removed legacy chunk layout (%d dirs) under %s", len(entries), legacyDir)
-		}
-	}
+	a.sweepLegacyUploadFiles(storage.LegacyUploadRoot(a.Settings.FileStorageDir))
 }
 
-// deleteUploadVictimFiles removes the pre-allocated file of every purged session
-// that never produced a clip.
 func (a *App) deleteUploadVictimFiles(victims []repository.UploadPurgeVictim) {
-	for _, v := range victims {
-		if v.StagedPath != "" && !v.HasClip {
-			_ = storage.RemoveUploadFile(v.StagedPath)
+	for _, victim := range victims {
+		if victim.StagedPath != "" {
+			if err := a.removeUnreferencedFile(victim.StagedPath); err != nil {
+				a.logger.Printf("WARN:    unable to remove expired upload file %s: %v", victim.StagedPath, err)
+			}
 		}
 	}
 }
@@ -1075,17 +1106,32 @@ func (a *App) reconcileClipQuota() {
 
 // purgeExpiredUploadsPeriodic is called by the cleanup worker (timeout path).
 func (a *App) purgeExpiredUploadsPeriodic() {
-	victims, err := a.Repo.PurgeExpiredUploads(time.Now().UTC().Unix())
+	sessions, err := a.Repo.ListUploadSessions()
 	if err != nil {
-		a.logger.Printf("ERROR:    upload cleanup worker failed: %v", err)
+		a.logger.Printf("ERROR:    upload cleanup list failed: %v", err)
 		return
 	}
-	a.deleteUploadVictimFiles(victims)
-	// Reap containers that no session row and no clip references any more. This
-	// closes the last orphan path: an expired idempotency key purged inside the
-	// repository (init racing the worker) returns no victim to the handler, so
-	// nobody would delete the old container until the next process start.
-	// A live upload can never be reaped: its row is inserted BEFORE its file is
-	// created, so an in-flight container is always referenced.
+	now := time.Now().UTC().Unix()
+	for _, candidate := range sessions {
+		if !candidate.IsExpired(now) {
+			continue
+		}
+		unlock, err := a.uploadLocks.acquire(context.Background(), "session:"+candidate.ID, true, true, nil)
+		if err != nil {
+			continue
+		}
+		victims, err := a.Repo.PurgeExpiredUpload(candidate.ID, time.Now().UTC().Unix())
+		if err != nil {
+			a.logger.Printf("ERROR:    upload cleanup failed for %s: %v", candidate.ID, err)
+		} else {
+			a.deleteUploadVictimFiles(victims)
+		}
+		unlock()
+	}
 	a.sweepOrphanUploadFiles()
+}
+
+func isChunkTimeout(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
 }

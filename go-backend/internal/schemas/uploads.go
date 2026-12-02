@@ -197,3 +197,16 @@ type UploadChunkResponse struct {
 // upload ends as a file clip, and the clip parameters were captured (and
 // validated) by UploadInitRequest at init, so complete only replays the values
 // stored on the session row. Its success body is a ClipResponse.
+
+// UploadChunkSummaryResponse is opt-in (PUT ?progress=summary). Index confirms
+// this request only; GET remains the complete authoritative resume snapshot.
+// receivedChunks is deliberately absent so no partial list can be mistaken for
+// a complete one. ReceivedCount is an observation during concurrent PUTs.
+type UploadChunkSummaryResponse struct {
+	Progress      string `json:"progress"`
+	UploadID      string `json:"uploadId"`
+	Index         int    `json:"index"`
+	ReceivedCount int    `json:"receivedCount"`
+	TotalChunks   int    `json:"totalChunks"`
+	Complete      bool   `json:"complete"`
+}

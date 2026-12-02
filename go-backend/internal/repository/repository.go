@@ -156,9 +156,10 @@ type TokenRecord struct {
 // ClipRepository mirrors the ClipRepository class. The mutex reproduces the
 // threading.Lock that guards every write in the Python implementation.
 type ClipRepository struct {
-	settings *config.Settings
-	db       *sql.DB
-	mu       sync.Mutex
+	settings   *config.Settings
+	db         *sql.DB
+	mu         sync.Mutex
+	removeFile func(string) error
 }
 
 // NewClipRepository opens (and migrates) the SQLite database.
@@ -218,6 +219,10 @@ func openDatabase(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("unable to open sqlite database: %w", errors.Join(err, pingErr))
 	}
+	if _, pragmaErr := db.Exec("PRAGMA synchronous=FULL"); pragmaErr != nil {
+		db.Close()
+		return nil, pragmaErr
+	}
 	if _, pragmaErr := db.Exec("PRAGMA busy_timeout=10000"); pragmaErr != nil {
 		db.Close()
 		return nil, pragmaErr
@@ -235,7 +240,7 @@ func buildDSN(absolutePath string) string {
 	return "file:" + escaped +
 		"?_pragma=busy_timeout(10000)" +
 		"&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)"
+		"&_pragma=synchronous(FULL)"
 }
 
 func (r *ClipRepository) ensureSchema() error {
@@ -312,6 +317,14 @@ func (r *ClipRepository) ensureSchema() error {
 	}
 	if _, err := r.db.Exec(uploadRequestIDIndex); err != nil {
 		return fmt.Errorf("unable to migrate schema: %w", err)
+	}
+	for _, statement := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_upload_sessions_staged_path ON upload_sessions(staged_path)",
+		"CREATE INDEX IF NOT EXISTS idx_clips_file_path ON clips(file_path)",
+	} {
+		if _, err := r.db.Exec(statement); err != nil {
+			return fmt.Errorf("unable to index file ownership: %w", err)
+		}
 	}
 	// upload_quota single row (id=1); created above, seeded once here.
 	if _, err := r.db.Exec(uploadQuotaSeedRow); err != nil {
@@ -609,6 +622,25 @@ type CreateClipParams struct {
 
 // CreateClip mirrors ClipRepository.create_clip.
 func (r *ClipRepository) CreateClip(params CreateClipParams) (*models.Clip, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	clip, err := r.createClipTx(tx, params)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return clip, nil
+}
+
+// createClipTx never locks, commits or performs file I/O. Caller owns r.mu.
+func (r *ClipRepository) createClipTx(tx *sql.Tx, params CreateClipParams) (*models.Clip, error) {
 	expiresAt := time.UnixMilli(params.ExpiresAtMs).UTC()
 	if !expiresAt.After(time.Now().UTC()) {
 		return nil, apperr.NewValueErrorCode(apperr.CodeInvalidExpiresAt, "过期时间必须晚于当前时间")
@@ -617,15 +649,6 @@ func (r *ClipRepository) CreateClip(params CreateClipParams) (*models.Clip, erro
 	if environmentID == "" {
 		return nil, apperr.NewValueErrorCode(apperr.CodeMissingEnvironment, "剪贴板所属标识缺失")
 	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	tx, err := r.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback() //nolint:errcheck
 
 	if params.AccessCode != nil && *params.AccessCode != "" {
 		var existingID string
@@ -692,9 +715,6 @@ func (r *ClipRepository) CreateClip(params CreateClipParams) (*models.Clip, erro
 
 	clip, err := scanClip(tx.QueryRow("SELECT "+clipColumns+" FROM clips WHERE id = ?", clipID).Scan)
 	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return clip, nil
@@ -883,6 +903,9 @@ func (r *ClipRepository) DeleteClip(clipID string, environmentID string) (bool, 
 		if err := r.releaseClipQuotaTx(tx, fileSize.Int64); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("UPDATE upload_sessions SET staged_path = NULL WHERE clip_id = ? AND status = ?", clipID, UploadStatusCompleted); err != nil {
+			return err
+		}
 		filePath = storedPath.String
 		return tx.Commit()
 	}()
@@ -895,7 +918,9 @@ func (r *ClipRepository) DeleteClip(clipID string, environmentID string) (bool, 
 		return false, err
 	}
 	if filePath != "" {
-		_ = os.Remove(filePath)
+		if err := r.removeUnreferenced(filePath); err != nil {
+			return true, err
+		}
 	}
 	return true, nil
 }
@@ -927,10 +952,20 @@ func (r *ClipRepository) IncrementDownloads(clipID string, environmentID string)
 	if clip.EnvironmentID != normalizedEnv {
 		return nil, false, nil
 	}
-	newCount := clip.DownloadCount + 1
-	if _, err := tx.Exec("UPDATE clips SET download_count = ? WHERE id = ?", newCount, clipID); err != nil {
+	res, err := tx.Exec(`UPDATE clips SET download_count = download_count + 1
+		WHERE id = ? AND owner_id = ? AND expires_at > ? AND download_count < max_downloads`,
+		clipID, normalizedEnv, nowUnix())
+	if err != nil {
 		return nil, false, err
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	if affected != 1 {
+		return nil, false, nil
+	}
+	newCount := clip.DownloadCount + 1
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
@@ -985,6 +1020,11 @@ func (r *ClipRepository) PurgeInactive() (int, error) {
 			r.mu.Unlock()
 			return 0, err
 		}
+		if _, err := tx.Exec("UPDATE upload_sessions SET staged_path = NULL WHERE clip_id = ? AND status = ?", victim.id, UploadStatusCompleted); err != nil {
+			_ = tx.Rollback()
+			r.mu.Unlock()
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		r.mu.Unlock()
@@ -994,7 +1034,9 @@ func (r *ClipRepository) PurgeInactive() (int, error) {
 
 	for _, victim := range victims {
 		if victim.filePath != "" {
-			_ = os.Remove(victim.filePath)
+			if err := r.removeUnreferenced(victim.filePath); err != nil {
+				return len(victims), err
+			}
 		}
 	}
 	return len(victims), nil

@@ -4,38 +4,17 @@
 本文档记录四项审计/改动：配额一致性审查、purge 二次释放回归测试、成功会话保留行为测试、
 以及成功后 `expires_at` 收缩并让幂等路径忽略 `expires_at`。
 
-## 1. 配额生命周期审查（与活动上传会话的交互）
+## 1. 当前配额与所有权生命周期
 
-预留（reserve）与释放（release）的**唯一入口**如下，均为短事务、CAS 语义，文件 IO 在锁外：
+2026-12-02 更新：INIT 的幂等检查、数量门禁、字节预留与会话 INSERT 已合并为短事务；HTTP 不再调用 Reserve / Compensate 包围会话创建。容器创建失败通过所属会话的 CAS 归还预留；不得无条件删除碰撞路径。
 
-| 时机 | 代码 | 配额动作 | 幂等保证 |
-| --- | --- | --- | --- |
-| `POST /api/uploads/init` | `ReserveUploadQuota(fileSize, limit)` | `reserved_bytes += fileSize`，`reserved_bytes + fileSize <= limit` 作为 UPDATE 谓词 | 失败（507）时账本不动 |
-| init 中预留后、行落库前的任何提前返回 | `CompensateUploadQuota(fileSize)`（`defer`） | `reserved_bytes -= fileSize`，仅当 `reserved_bytes >= fileSize` | 第二次调用返回 `false`，永不写负 |
-| 会话行落库成功后容器创建失败 | `AbortUploadSession` | 行内 `quota_released` CAS 命中后 `-= fileSize` | `reservationHeld=false`，`defer` 不再补偿 |
-| `DELETE /api/uploads/{id}` | `AbortUploadSession` | 同上 | `quota_released` CAS，重复 DELETE 404 且不动账本 |
-| `POST .../complete` 成功 | `CompleteUploadSession`（同一事务） | 同上，且 `expires_at` 收缩为短窗口 | CAS 命中即释放，崩溃也不会永久占用 |
-| complete 失败回滚 | `FailComplete` | **不释放**（会话回到 `active`，字节仍在盘上） | 只有终态释放，`RecomputeUploadQuota` 与之一致 |
-| 过期清理（进程启动 + 周期 worker） | `PurgeExpiredUploads` → `releaseQuotaTx` | 删行前释放一次 | 行内 CAS：已成功释放过的行不会二次扣减 |
-| 对账 | `RecomputeUploadQuota` | 用 `SUM(file_size) WHERE status='active' AND quota_released=0` 覆盖账本 | 只修计数，不动任何文件 |
+COMPLETE 的最终事务 `CompleteUploadWithClip` 同时创建 clip、计入 stored quota、关联 completed / clip_id、缩短 replay TTL 并归还 upload quota。失败全部回滚，`FailComplete` 恢复 active 并保留回执与预留。
 
-**审查结论（错误路径一致性）**
+对账只按 `SUM(file_size) WHERE quota_released = 0`，包括 active 与 completing。`releaseQuotaTx` 同时检查会话标志与账本扣减的受影响行数；账本不足时整笔失败，不把释放标志单独提交。
 
-1. init 的每一条提前返回路径（快照复用、业务校验、验证码、507、磁盘水位、插入冲突）都恰好归还一次预留：
-   `reservationHeld` 只在 `CreateOrGetUploadSession` 返回 `created=true` 时置为 `false`（此时预留已由行持有），
-   其余路径由 `defer` 补偿一次。`CompensateUploadQuota` 带 `reserved_bytes >= fileSize` 谓词，
-   即使被重复调用也只会返回 `false`，不会吞掉别人的预留（新增测试
-   `TestCompensateUploadQuotaNeverEatsLiveReservations`）。
-2. 行已落库、容器创建失败的路径（`PreallocateFile` 失败）此前只做 `_, _ = AbortUploadSession(...)`，
-   错误被丢弃；现在改为记录日志并显式走 `AbortUploadSession`（行持有预留 → 由行的 CAS 释放，
-   `defer` 不再补偿），可注入失败点由 `App.preallocateUploadFn` 提供（新增测试
-   `TestInitPreallocationFailureReturnsReservation`：哨兵 700B 保持不动、行与容器都不残留、同一 `requestId` 可立即重试成功）。
-3. complete 失败必须保留预留：字节仍在盘上、会话回到 `active`，释放会形成“最多一个 TTL 的配额绕过”，
-   并与对账 SQL 矛盾（既有测试 `TestFailCompleteKeepsReservationUntilTerminal` / `QuotaHeldAfterCompleteRollback` 锁定）。
-4. 成功会话的释放发生在 `CompleteUploadSession` 的同一事务内；行随后被 purge 删除时携带的
-   `quota_released=1` 让 CAS 必然落空，因此**不会**二次扣减（见第 2 节测试）。
-5. 容器文件只在“行先落库、文件后创建”的顺序下产生，周期 worker 新增的孤儿文件回收
-   （`sweepOrphanUploadFiles`）因此不可能删掉进行中的上传。
+文件清理在生命周期协调后，逐路径重新查询当前会话 / clip 引用；“行先落库、文件后创建”本身不足以证明旧快照清扫安全。删除 clip 时清空关联 completed 行的 staged_path，但保留幂等记录和 clip_id；已删除的交付不再保留无配额的文件所有权。
+
+完整说明及待运行用例见 [实施记录](remediation-implementation-notes.md)。
 
 ## 2. purge 不会二次释放已成功会话的配额
 
@@ -70,23 +49,23 @@ UPDATE upload_sessions SET quota_released = 1 WHERE id = ? AND quota_released = 
 
 - 配置：`CompletedUploadTTLSeconds`（`SUPER_CLIPBOARD_UPLOAD_COMPLETED_TTL_SECONDS`，默认 **300s**），
   `EffectiveCompletedUploadTTL()` 会把它夹在 `[1s, EffectiveUploadTTL()]` 之间。
-- `CompleteUploadSession` 在同一事务里执行
+- `CompleteUploadWithClip` / `finishUploadTx` 在最终事务里执行
   `expires_at = min(now + CompletedUploadTTL, 原 expires_at)`：
   成功会话不再占用 24h 的 resume 窗口，行与 `(environment_id, request_id)` 槽位在几分钟内被清理。
 - `UploadSession.AcceptsReplay(now)`：**`completed` 会话无条件可重放**（`expires_at` 只决定“何时删行”，
   不决定“重试怎么答”）；`active` / `completing` 仍按 resume TTL 判定过期。
   这样即便重试发生在窗口之后、worker 清理之前，也不会因为 `expires_at` 而开出第二个会话/第二份文件/第二个 clip。
 - 应用点：`handleInitUpload`（幂等预检）、`loadActiveUpload`（GET/PUT/complete 的 404/410 判定）、
-  `CreateOrGetUploadSession` 与 `replayExistingSession`（并发插入竞争后的复用）。
+  `CreateOrGetUploadSessionWithQuota`（事务内优先幂等复用）。
 - 测试：`TestCompletedUploadTTL`（config 边界）、`TestCompleteShortensSessionExpiry`、
   `TestAcceptsReplayIgnoresExpiryForCompletedSession`（repository）、
   `TestCompletedSessionRetainedForIdempotentRetry` 第 2~4 段（api，含“窗口已过但未 purge 仍重放”）。
 
-## 5. 验收
+## 5. 待重新执行的验收（本轮未运行）
 
 ```bash
 cd go-backend
-gofmt -l .            # 空
-go vet ./...          # 空
+gofmt -l .
+go vet ./...
 go test ./... -race -count=2
 ```

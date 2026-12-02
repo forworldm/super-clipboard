@@ -84,6 +84,13 @@ Vite 开发服务器场景下把后端改到 5174，再 `BACKEND_PORT=5174 npm r
 | `SUPER_CLIPBOARD_MAX_ACTIVE_UPLOAD_SESSIONS` | `1000` | 并发活动上传会话上限，`0` = 不限 |
 | `SUPER_CLIPBOARD_MIN_FREE_DISK_BYTES` | `1073741824`（1GiB） | 可用磁盘水位，低于则拒绝写入，`0` = 不限 |
 | `SUPER_CLIPBOARD_STORED_TOTAL_QUOTA_BYTES` | `10737418240`（10GiB） | 已保存片段文件总大小上限（`SUM(clips.file_size)`），`0` = 不限 |
+| `SUPER_CLIPBOARD_UPLOAD_READ_IDLE_SECONDS` | `60` | 分片 body 空闲读取时限，正整数，最大 86400 秒 |
+| `SUPER_CLIPBOARD_UPLOAD_READ_TOTAL_SECONDS` | `300` | 分片请求准入后的总时限，正整数，最大 86400 秒 |
+| `SUPER_CLIPBOARD_MAX_INFLIGHT_CHUNKS` | `64` | 全局在途 PUT 上限，正整数，最大 65536；满额立即 429 |
+| `SUPER_CLIPBOARD_MAX_INFLIGHT_CHUNKS_PER_UPLOAD` | `4` | 单会话在途 PUT 上限，正整数，最大 65536 |
+
+分片上传保持默认完整进度响应；可选 `PUT .../chunks/{index}?progress=summary` 避免返回全量索引，断点恢复仍用 GET。
+本轮并发、事务、下载资格与持久化调整见 [修复实施记录](docs/remediation-implementation-notes.md)。新增测试尚未运行，前端接入另行安排。
 
 同时支持工作目录下的 `.env` 文件；真实环境变量优先级高于 `.env`（与 pydantic-settings 一致）。
 
@@ -99,7 +106,7 @@ Vite 开发服务器场景下把后端改到 5174，再 `BACKEND_PORT=5174 npm r
 | `GET /api/clips/{clip_id}?environmentId=` | 读取片段 | 200 | 404 `片段未找到`、404 `片段已过期或达到下载次数` |
 | `GET /api/clips/code/{access_code}` | 按短码读取片段 | 200 | 404 `直链不存在或已过期` |
 | `DELETE /api/clips/{clip_id}?environmentId=` | 删除片段及其文件 | 200 `{ok:true}` | 404 `片段未找到` |
-| `POST /api/clips/{clip_id}/download?environmentId=` | 计数 +1，达上限即销毁 | 200 `{clip, removed}` | 404 `片段未找到`、410 `片段已过期或销毁` |
+| `POST /api/clips/{clip_id}/download?environmentId=` | 原子领取一次计数，最后一次成功后销毁 | 200 `{clip, removed}` | 404 `片段未找到`（含无剩余资格） |
 | `GET /api/clips/{clip_id}/file?environmentId=` | 下载文件（`Content-Disposition: attachment`） | 200 | 404 / 410 `文件已丢失`、410 `文件已过期或销毁` |
 | `POST /api/tokens/register` | 注册/续期持久 Token | 200 `TokenRegisterResponse` | 409 `持久 Token 已被其他设备占用，请稍后重试` |
 | `GET /api/config` | 下发验证码配置 | 200 `{captchaProvider, captchaSiteKey}` | — |

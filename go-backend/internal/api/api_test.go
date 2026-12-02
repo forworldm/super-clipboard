@@ -628,9 +628,8 @@ func TestDeleteAndDownloadTracking(t *testing.T) {
 	requireStatus(t, again, http.StatusNotFound)
 }
 
-// TestDownloadExhaustionReturns410 covers the 410 branch of /download: the
-// clip that reaches its limit is destroyed right away, so the next call is 404.
-func TestDownloadExhaustionReturns410(t *testing.T) {
+// TestDownloadLastClaimSucceeds consumes the last slot and schedules deletion.
+func TestDownloadLastClaimSucceeds(t *testing.T) {
 	app := newTestApp(t, nil)
 	environmentID := "owner-exhaust"
 
@@ -645,10 +644,14 @@ func TestDownloadExhaustionReturns410(t *testing.T) {
 	}
 
 	second := do(t, app, http.MethodPost, "/api/clips/"+clipID+"/download?environmentId="+environmentID, nil)
-	requireStatus(t, second, http.StatusGone)
-	if decode(t, second)["detail"] != "片段已过期或销毁" {
-		t.Fatalf("unexpected detail %v", decode(t, second))
+	requireStatus(t, second, http.StatusOK)
+	if decode(t, second)["removed"] != true {
+		t.Fatalf("last claim must report removal: %s", second.Body.String())
 	}
+	waitFor(t, func() bool {
+		clip, _ := app.Repo.GetClip(clipID)
+		return clip == nil
+	})
 
 	third := do(t, app, http.MethodPost, "/api/clips/"+clipID+"/download?environmentId="+environmentID, nil)
 	requireStatus(t, third, http.StatusNotFound)

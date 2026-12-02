@@ -61,6 +61,12 @@ func writeHTML(w http.ResponseWriter, status int, content string) {
 //   - ValueError escaping a handler -> 400 {"detail": "..."}
 //   - anything else                 -> 500 "Internal Server Error" (text/plain)
 func writeError(w http.ResponseWriter, err error) {
+	var limited *apperr.UploadLimitError
+	if errors.As(err, &limited) {
+		w.Header().Set("Retry-After", "1")
+		writeJSONResponse(w, http.StatusTooManyRequests, limited.Error())
+		return
+	}
 	var validationError *schemas.ValidationError
 	if errors.As(err, &validationError) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{"detail": validationError.Details})
@@ -121,7 +127,12 @@ func writeFileResponse(w http.ResponseWriter, r *http.Request, path string, medi
 		return err
 	}
 	defer file.Close()
+	return writeOpenFileResponse(w, r, file, mediaType, filename)
+}
 
+// The descriptor is opened under path coordination before claiming a download.
+// Streaming an already-open inode needs no lock and cannot block cleanup.
+func writeOpenFileResponse(w http.ResponseWriter, r *http.Request, file *os.File, mediaType, filename string) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err

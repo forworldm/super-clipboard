@@ -55,19 +55,13 @@ upload_quota.reserved_bytes == SUM(file_size) FROM upload_sessions WHERE quota_r
 升级不会凭空发放额度，也不会把已结束会话的字节算进来。
 回归测试：`TestLegacyDatabaseQuotaSeedCountsEveryHolder`。
 
-## 3. init 三道闸门（`handleInitUpload`，顺序固定）
+## 3. 原子 INIT（`CreateOrGetUploadSessionWithQuota`）
 
-1. **会话数**：`COUNT(*) WHERE quota_released = 0 < MaxActiveUploadSessions`，否则 507
-   （`CountUploadSessionsHoldingQuota`；用 `status='active'` 会把 `completing` 会话漏出闸门）。
-2. **配额预留**：事务内原子 CAS
-   `UPDATE upload_quota SET reserved_bytes = reserved_bytes + ? WHERE id=1 AND reserved_bytes + ? <= ?`
-   `RowsAffected==0` → 507。预留量 = 客户端声明的 `fileSize`。
-3. **磁盘水位**：`statfs Bavail*Bsize >= MinFreeDiskBytes`，否则 507 并立即归还预留。
+HTTP 层在锁外完成校验、captcha 与磁盘水位探测。短事务内先重查幂等键，再依次检查持有预留的会话数、CAS 预留字节和预先取得的水位结果，最后 INSERT 会话；任何一步失败都整体回滚，不再需要裸字节补偿。
 
-三道闸门全部在**建会话 / 写盘之前**执行，任一失败：不创建会话、不写磁盘、
-不留下配额残留（预留由 `defer` 补偿归还）。
-captcha 与幂等 replay 语义不变：replay 命中在闸门之前返回，**不重复预留**；
-`CreateOrGetUploadSession` 抢锁失败（`created=false`）同样归还本次预留。
+持有者仍按 `quota_released = 0` 计数，零字节上传也占一个会话槽。完成中的会话保留预留；已满额时相同幂等键重放不被新建门禁拒绝。普通 `CreateUploadSession` / `CreateOrGetUploadSession` 也自动预留，调用者不得再次 Reserve。
+
+过期幂等键返回所属会话，由应用层先协调取消及文件清理，再允许复用。文件创建在事务外、初始化与路径保护下进行；只有成功排他创建的操作才有失败清理权。
 
 ## 4. 释放（幂等，只能释放一次）
 
@@ -152,4 +146,4 @@ recompute = SUM(file_size) FROM upload_sessions WHERE quota_released = 0   -- �
 | `docs: 验收说明` | 本文档 | 人工核对 |
 | `fix: 账本只认 quota_released（completing 会计入）` | 设计项 1、3、4、6 | `go test ./... -run 'Ledger\|Completing\|Reservation\|Legacy' -v` |
 
-整体回归：`cd go-backend && go test ./... -race -count=2`（全绿，含既有用例）。
+历史回归命令：`cd go-backend && go test ./... -race -count=2`。本轮改动未运行，不能据历史结果推断当前通过。

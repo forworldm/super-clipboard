@@ -632,6 +632,8 @@ func TestExpiredSessionHandling(t *testing.T) {
 // TestConcurrentChunkUploads proves parallel PUTs (no long global lock).
 func TestConcurrentChunkUploads(t *testing.T) {
 	app := newTestApp(t, smallChunkSettings())
+	// This test exercises five distinct ranges; admission limits have their own tests.
+	app.Settings.MaxInflightChunksPerUpload = 5
 	chunkSize := 64 << 10
 	totalChunks := 5
 	fileSize := chunkSize*(totalChunks-1) + 7777

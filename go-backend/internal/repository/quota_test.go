@@ -37,9 +37,6 @@ func createReservingSession(t *testing.T, repo *ClipRepository, name string, fil
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := repo.ReserveUploadQuota(fileSize, 0); err != nil {
-		t.Fatalf("reserve quota: %v", err)
-	}
 	if got := reservedBytes(t, repo); got != before+fileSize {
 		t.Fatalf("reserved = %d, want %d", got, before+fileSize)
 	}

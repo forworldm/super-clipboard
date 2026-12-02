@@ -121,60 +121,20 @@ func (r *ClipRepository) UploadQuotaDrift() (ledger int64, expected int64, err e
 // the UPDATE, so N concurrent inits against a budget that fits M of them let
 // exactly M through; the rest see RowsAffected == 0 and get a typed 507 error.
 // limit <= 0 means "unlimited" and only appends the reservation.
+// Deprecated: session creation reserves atomically. This raw ledger operation
+// is only for maintenance and must never bracket a live session INSERT.
 func (r *ClipRepository) ReserveUploadQuota(fileSize int64, limit int64) error {
-	if fileSize < 0 {
-		return errors.New("file size must be >= 0")
-	}
-	if limit < 0 {
-		return errors.New("upload quota limit must be >= 0")
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := nowUnix()
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
-
-	var (
-		res      sql.Result
-		stmtErr  error
-		reserved int64
-	)
-	if limit > 0 {
-		res, stmtErr = tx.Exec(`UPDATE upload_quota SET reserved_bytes = reserved_bytes + ?, updated_at = ?
-			WHERE id = 1 AND reserved_bytes >= 0 AND reserved_bytes + ? <= ?`,
-			fileSize, now, fileSize, limit)
-	} else {
-		res, stmtErr = tx.Exec(`UPDATE upload_quota SET reserved_bytes = reserved_bytes + ?, updated_at = ?
-			WHERE id = 1 AND reserved_bytes >= 0`, fileSize, now)
-	}
-	if stmtErr != nil {
-		return stmtErr
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
+	if err := r.reserveUploadQuotaTx(tx, fileSize, limit); err != nil {
 		return err
 	}
-	if affected == 1 {
-		return tx.Commit()
-	}
-	// CAS refused: either the budget is exhausted or the ledger row is gone.
-	_ = tx.QueryRow("SELECT reserved_bytes FROM upload_quota WHERE id = 1").Scan(&reserved)
-	if err := tx.Rollback(); err != nil {
-		return err
-	}
-	if limit <= 0 {
-		return errors.New("upload quota ledger row is missing")
-	}
-	return &apperr.StorageError{
-		Code:      apperr.StorageCodeQuota,
-		Message:   fmt.Sprintf("上传配额不足：已预留 %d 字节，再预留 %d 字节将超出总量配额 %d 字节", reserved, fileSize, limit),
-		Requested: fileSize,
-		Used:      reserved,
-		Limit:     limit,
-	}
+	return tx.Commit()
 }
 
 // CompensateUploadQuota returns a reservation that never became a session row
@@ -224,9 +184,17 @@ func (r *ClipRepository) releaseQuotaTx(tx *sql.Tx, uploadID string, fileSize in
 	if affected != 1 {
 		return false, nil // already released (or the row is gone): nothing to do
 	}
-	if _, err := tx.Exec(`UPDATE upload_quota SET reserved_bytes = reserved_bytes - ?, updated_at = ?
-		WHERE id = 1 AND reserved_bytes >= ?`, fileSize, now, fileSize); err != nil {
+	res, err = tx.Exec(`UPDATE upload_quota SET reserved_bytes = reserved_bytes - ?, updated_at = ?
+		WHERE id = 1 AND reserved_bytes >= ?`, fileSize, now, fileSize)
+	if err != nil {
 		return false, err
+	}
+	affected, err = res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected != 1 {
+		return false, errors.New("upload quota ledger inconsistent with session reservation")
 	}
 	return true, nil
 }

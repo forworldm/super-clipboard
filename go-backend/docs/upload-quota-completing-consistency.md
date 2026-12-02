@@ -1,5 +1,8 @@
 # 复查结论：账本必须只认 `quota_released`（`completing` 会计入）
 
+> 2026-12-02：本文保留此前专项记录。当前原子 INIT / COMPLETE、文件协调及未验收项以 [实施记录](remediation-implementation-notes.md) 为准；本轮未编译、未运行测试，文中的历史“全绿”不代表当前版本已验收。
+
+
 分支：`w-dev` · 范围：`internal/repository/quota.go`、`internal/repository/repository.go`、
 `internal/repository/uploads.go`、`internal/api/uploads.go` + 测试/文档。
 

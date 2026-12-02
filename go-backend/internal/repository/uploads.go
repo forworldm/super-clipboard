@@ -1,33 +1,9 @@
-// Package repository -- chunked upload sessions.
-//
-// Design notes (read before modifying):
-//
-//   - Sessions are persisted in SQLite (upload_sessions + upload_chunks) so a
-//     power failure / process restart does not lose resume state. The byte
-//     container is ONE file per session: it is pre-allocated by INIT at its
-//     FINAL path (upload_sessions.staged_path, truncate(file_size)) and every
-//     chunk is written in place at index*chunk_size. There are no per-chunk
-//     files, no assembly step and no second copy of the bytes.
-//   - upload_chunks is therefore the SINGLE source of truth for progress: a row
-//     means "this byte range was written and synced". Nothing else is consulted
-//     to answer "which chunks do I still need?".
-//   - Concurrency: the global r.mu serialises short DB transactions only. File
-//     IO (chunk writes, deletions) ALWAYS happens outside r.mu, and chunk writes
-//     target disjoint byte ranges, so a slow disk never blocks unrelated
-//     uploads/clips. Cross-operation races (PUT vs COMPLETE vs DELETE) are
-//     resolved with atomic SQL predicates (e.g. UPDATE ... WHERE status='active')
-//     plus the receipt table; see handlers for the protocol.
-//   - Crash recovery: COMPLETE flips active->completing before inserting the
-//     clip. The flip is a pure concurrency guard now (there is no long IO to
-//     cover); a row left in `completing` by a power loss is rolled back to
-//     `active` by startup reconciliation (ResetStuckCompleting), keeping its
-//     pre-allocated file and its receipts.
-//   - Quota: `completing` STILL HOLDS its reservation -- the flip is not a
-//     release, and only the terminal transitions (complete success, abort,
-//     expiry purge) call releaseQuotaTx. The ledger is therefore keyed on the
-//     quota_released flag alone (reservationsHeldPredicate in quota.go), never on
-//     the status column; see RecomputeUploadQuota for why a status filter there
-//     would silently grant the bytes twice.
+// Package repository persists upload sessions, receipts and quota ownership.
+// File I/O is never performed under r.mu. API lifecycle/chunk/path guards cover
+// the cross-operation file protocol; SQL predicates alone cannot protect WriteAt.
+// INIT publishes its reservation and session atomically; COMPLETE publishes its
+// clip, completion marker and quota transfer in one final transaction. Startup
+// recovery recognizes historical split commits before resetting unfinished work.
 package repository
 
 import (
@@ -35,7 +11,6 @@ import (
 	"errors"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -221,6 +196,8 @@ const uploadColumns = `id, filename, file_size, mime_type, chunk_size, total_chu
 // Clip params come from the init request (already validated by the API layer)
 // and are stored on the session; COMPLETE turns them into a clip row.
 type CreateUploadSessionParams struct {
+	// ID is assigned by the API before publishing the row under its lifecycle lock.
+	ID       string
 	Filename string
 	FileSize int64
 	MimeType string
@@ -291,34 +268,11 @@ func (r *ClipRepository) normalizeUploadParams(params CreateUploadSessionParams)
 	return session, nil
 }
 
-// CreateUploadSession inserts a new active session. Pure DB work (short lock).
+// CreateUploadSession creates a reservation and its owner atomically. Callers
+// must not separately ReserveUploadQuota for the same session.
 func (r *ClipRepository) CreateUploadSession(params CreateUploadSessionParams) (*UploadSession, error) {
-	session, err := r.normalizeUploadParams(params)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.insertUploadSession(session); err != nil {
-		return nil, err
-	}
-	return session, nil
-}
-
-// insertUploadSession performs the raw INSERT (short lock).
-func (r *ClipRepository) insertUploadSession(session *UploadSession) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, err := r.db.Exec(`INSERT INTO upload_sessions (`+uploadColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?, ?)`,
-		session.ID, session.Filename, session.FileSize, session.MimeType,
-		session.ChunkSize, session.TotalChunks, session.Status,
-		session.EnvironmentID, session.CreatedAt, session.UpdatedAt, session.ExpiresAt,
-		nullIfEmpty(session.StagedPath), nullIfEmpty(session.RequestID),
-		nullInt64Zero(session.ClipExpiresAt),
-		nullIntPtr(session.ClipMaxDownloads),
-		nullStringPtr(session.ClipAccessCode),
-		nullStringPtr(session.ClipAccessToken),
-	)
-	return err
+	session, _, err := r.CreateOrGetUploadSessionWithQuota(params, 0, 0, nil)
+	return session, err
 }
 
 // GetUploadSessionByRequestID looks up the idempotency key (env, requestID).
@@ -339,103 +293,11 @@ func (r *ClipRepository) GetUploadSessionByRequestID(environmentID string, reque
 	return session, nil
 }
 
-// maxInitAttempts bounds the idempotency retries of CreateOrGetUploadSession.
-// The first attempt is the normal path; the remaining ones only ever run after
-// the insert lost a race on the (environment_id, request_id) UNIQUE index, so
-// the INSERT executes at most maxInitAttempts times per call.
-const maxInitAttempts = 3
-
-// CreateOrGetUploadSession implements idempotent init on (env, requestID):
-//   - a live session for the key is returned with created=false (replay);
-//   - an expired session for the key is purged and replaced with a fresh one;
-//   - without a requestID this always creates (no dedup possible).
-//
-// Two parallel inits race on the partial UNIQUE index: the loser re-reads the
-// winner's row and returns it, so exactly one session consumes the key.
-//
-// Losing that race is RETRIED (bounded by maxInitAttempts) rather than failing
-// the request: the loop head re-reads the key, so a retry either replays the
-// winner or -- when the winner vanished between our failed insert and the retry
-// (the cleanup worker purged an expired row) -- publishes this session and wins
-// the key itself. Only a UNIQUE violation with a requestID set is retryable;
-// every other outcome (validation error, DB/IO error, an expired key whose row
-// cannot be purged yet because it is mid-merge) returns immediately, so the loop
-// can never spin on a permanent condition.
-func (r *ClipRepository) CreateOrGetUploadSession(params CreateUploadSessionParams) (session *UploadSession, created bool, err error) {
-	requestID := strings.TrimSpace(params.RequestID)
-	env := strings.TrimSpace(params.EnvironmentID)
-	for attempt := 0; attempt < maxInitAttempts; attempt++ {
-		if requestID != "" {
-			existing, lookupErr := r.GetUploadSessionByRequestID(env, requestID)
-			if lookupErr != nil {
-				return nil, false, lookupErr
-			}
-			if existing != nil {
-				if existing.AcceptsReplay(nowUnix()) {
-					return existing, false, nil
-				}
-				// Expired key: purge the stale row so the fresh insert below can
-				// reuse the index slot. File cleanup happens outside the repo.
-				// An in-flight merge (`completing`) refuses to be aborted, and
-				// then the key is still taken -- report it instead of replaying a
-				// dead session (its /complete would only ever 409/410). This is a
-				// permanent condition, not a race: do not retry it.
-				if _, abortErr := r.AbortUploadSession(existing.ID); abortErr != nil &&
-					!errors.Is(abortErr, sql.ErrNoRows) {
-					return nil, false, &SessionUnavailableError{Session: existing}
-				}
-			}
-		}
-		fresh, normErr := r.normalizeUploadParams(params)
-		if normErr != nil {
-			return nil, false, normErr
-		}
-		insertErr := r.insertUploadSession(fresh)
-		if insertErr == nil {
-			return fresh, true, nil
-		}
-		if requestID == "" || !isUniqueConstraintError(insertErr) {
-			// No idempotency key to dedup on, or a genuine failure: surface it.
-			return nil, false, insertErr
-		}
-		// Lost the insert race on (env, requestID): retry. Nothing was persisted
-		// by the failed insert (no session row, no chunks), so the next
-		// iteration re-reads the key and either replays the winner or creates the
-		// session itself.
-	}
-	// The retries were exhausted, which means another init (or a purge) keeps
-	// taking or dropping the key in between: report the state of the key instead
-	// of guessing -- replay of the winner, SessionUnavailableError for an
-	// expired-but-unpurgeable winner, or a clear idempotency conflict when no
-	// row carries the key anymore.
-	return r.replayExistingSession(env, requestID)
-}
-
-// replayExistingSession loads the session that owns an idempotency key and
-// decides whether it may be replayed: a live one is returned as-is (idempotent
-// init), while one that already expired is only replayable if its row vanished
-// in the meantime (cleanup raced us) -- otherwise the client must retry later.
-func (r *ClipRepository) replayExistingSession(env string, requestID string) (*UploadSession, bool, error) {
-	existing, lookupErr := r.GetUploadSessionByRequestID(env, requestID)
-	if lookupErr != nil {
-		return nil, false, lookupErr
-	}
-	if existing == nil {
-		return nil, false, errors.New("unable to create upload session (idempotency conflict)")
-	}
-	if !existing.AcceptsReplay(nowUnix()) {
-		return nil, false, &SessionUnavailableError{Session: existing}
-	}
-	return existing, false, nil
-}
-
-// isUniqueConstraintError matches any SQLite UNIQUE violation (table columns
-// or partial index), covering both modernc and cgo drivers' messages.
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+// CreateOrGetUploadSession is the unlimited variant of the atomic entry point.
+// An expired key is returned explicitly; only the application can coordinate
+// its cancellation and file cleanup before allowing reuse.
+func (r *ClipRepository) CreateOrGetUploadSession(params CreateUploadSessionParams) (*UploadSession, bool, error) {
+	return r.CreateOrGetUploadSessionWithQuota(params, 0, 0, nil)
 }
 
 // GetUploadSession loads a session by id (lock-free read). Returns (nil, nil)
@@ -513,17 +375,27 @@ func (r *ClipRepository) MarkChunkReceived(uploadID string, index int, size int6
 	defer tx.Rollback() //nolint:errcheck
 	var status string
 	var total, chunkSize int
-	var fileSize int64
+	var fileSize, expiresAt int64
 	if err := tx.QueryRow(
-		"SELECT status, total_chunks, chunk_size, file_size FROM upload_sessions WHERE id = ?", uploadID).
-		Scan(&status, &total, &chunkSize, &fileSize); err != nil {
+		"SELECT status, total_chunks, chunk_size, file_size, expires_at FROM upload_sessions WHERE id = ?", uploadID).
+		Scan(&status, &total, &chunkSize, &fileSize, &expiresAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sql.ErrNoRows
 		}
 		return err
 	}
-	if status == UploadStatusCompleted {
+	if status != UploadStatusActive {
 		return ErrUploadAlreadyCompleted
+	}
+	if expiresAt <= now {
+		return &SessionExpiredError{}
+	}
+	var owned bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM clips WHERE file_path = (SELECT staged_path FROM upload_sessions WHERE id = ?))", uploadID).Scan(&owned); err != nil {
+		return err
+	}
+	if owned {
+		return ErrUploadFileOwned
 	}
 	if index >= total || chunkSize <= 0 {
 		return ErrChunkIndexOutOfRange
@@ -895,6 +767,15 @@ func (r *ClipRepository) PurgeExpiredUploads(nowUnixSec int64) ([]UploadPurgeVic
 // window (<= 0 purges a stale `completing` row immediately). Tests use it to
 // drive the window deterministically.
 func (r *ClipRepository) PurgeExpiredUploadsWithGrace(nowUnixSec int64, completingGraceSeconds int64) ([]UploadPurgeVictim, error) {
+	return r.purgeExpiredUploadID("", nowUnixSec, completingGraceSeconds)
+}
+
+// PurgeExpiredUpload is used under the application's exclusive lifecycle lock.
+func (r *ClipRepository) PurgeExpiredUpload(id string, now int64) ([]UploadPurgeVictim, error) {
+	return r.purgeExpiredUploadID(id, now, CompletingPurgeGraceSeconds)
+}
+
+func (r *ClipRepository) purgeExpiredUploadID(id string, nowUnixSec int64, completingGraceSeconds int64) ([]UploadPurgeVictim, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := nowUnixSec - completingGraceSeconds
@@ -905,8 +786,8 @@ func (r *ClipRepository) PurgeExpiredUploadsWithGrace(nowUnixSec int64, completi
 					SELECT 1 FROM clips c WHERE c.file_path = s.staged_path) THEN 1
 				ELSE 0 END AS has_clip
 		FROM upload_sessions s
-		WHERE s.expires_at <= ? AND (s.status <> ? OR s.updated_at <= ?)`,
-		nowUnixSec, UploadStatusCompleting, cutoff)
+		WHERE s.expires_at <= ? AND (s.status <> ? OR s.updated_at <= ?) AND (? = '' OR s.id = ?)`,
+		nowUnixSec, UploadStatusCompleting, cutoff, id, id)
 	if err != nil {
 		return nil, err
 	}
@@ -958,45 +839,16 @@ func (r *ClipRepository) PurgeExpiredUploadsWithGrace(nowUnixSec int64, completi
 
 // StuckCompleting describes completing sessions found at startup (power loss).
 type StuckCompleting struct {
-	UploadID   string
-	StagedPath string
+	RecoveredClipID string
+	Conflict        bool
+	UploadID        string
+	StagedPath      string
 }
 
-// ResetStuckCompleting rolls every `completing` row back to `active` (a power
-// loss between the CAS and the clip insert). The pre-allocated file and the
-// chunk receipts stay untouched: they are still exactly what the client needs to
-// retry COMPLETE, so recovery is a single status update with no file IO.
+// ResetStuckCompleting is startup-only. It links unambiguous historical clip
+// deliveries, freezes conflicts, and resets only unfinished work without a clip.
 func (r *ClipRepository) ResetStuckCompleting() ([]StuckCompleting, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rows, err := r.db.Query(
-		"SELECT id, staged_path FROM upload_sessions WHERE status = ?", UploadStatusCompleting)
-	if err != nil {
-		return nil, err
-	}
-	var stuck []StuckCompleting
-	for rows.Next() {
-		var id string
-		var staged sql.NullString
-		if err := rows.Scan(&id, &staged); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		stuck = append(stuck, StuckCompleting{UploadID: id, StagedPath: staged.String})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(stuck) == 0 {
-		return nil, nil
-	}
-	now := time.Now().UTC().Unix()
-	if _, err := r.db.Exec(`UPDATE upload_sessions SET status = ?, updated_at = ?
-		WHERE status = ?`, UploadStatusActive, now, UploadStatusCompleting); err != nil {
-		return nil, err
-	}
-	return stuck, nil
+	return r.recoverUploadSessions()
 }
 
 // ListUploadSessions returns all sessions (for startup reconciliation).
@@ -1030,6 +882,13 @@ func (r *ClipRepository) ClearChunkReceipts(uploadID string) error {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	var status string
+	if err := tx.QueryRow("SELECT status FROM upload_sessions WHERE id = ?", uploadID).Scan(&status); err != nil {
+		return err
+	}
+	if status != UploadStatusActive {
+		return ErrUploadAlreadyCompleted
+	}
 	if _, err := tx.Exec("DELETE FROM upload_chunks WHERE upload_id = ?", uploadID); err != nil {
 		return err
 	}
@@ -1050,14 +909,12 @@ func (r *ClipRepository) DeleteChunkReceipt(uploadID string, index int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, err := r.db.Exec(
-		"DELETE FROM upload_chunks WHERE upload_id = ? AND chunk_index = ?", uploadID, index)
+		"DELETE FROM upload_chunks WHERE upload_id = ? AND chunk_index = ? AND EXISTS (SELECT 1 FROM upload_sessions WHERE id = ? AND status = ?)", uploadID, index, uploadID, UploadStatusActive)
 	return err
 }
 
-// ReferencedFilePaths returns every storage path that is still owned by a live
-// upload session or by an existing clip. Startup reconciliation uses it to sweep
-// files that no row points at (a crash between INSERT and file creation, or a
-// hand-copied leftovers) without ever touching clip data.
+// ReferencedFilePaths is a diagnostic inventory only. It cannot authorize
+// deletion: use a current IsFileReferenced check under path coordination.
 func (r *ClipRepository) ReferencedFilePaths() (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := r.db.Query("SELECT staged_path FROM upload_sessions WHERE staged_path IS NOT NULL")
