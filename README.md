@@ -36,6 +36,9 @@ npm run preview
 # 代码质量检查
 npm run lint
 npm run typecheck
+
+# Frontend regression tests (Node 20+; uses TypeScript)
+npm test
 ```
 
 1. **配置环境**：点击右上角“环境设置”，填写（或自动生成）持久 Token，保存后全局复用；该 Token 若 720 小时未使用会被自动销毁。

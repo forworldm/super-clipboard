@@ -15,6 +15,8 @@ import {
   TranslationValue
 } from "./locales";
 
+import { readPreference, writePreference } from "../utils/preferences";
+
 const LOCALE_STORAGE_KEY = "super-clipboard::locale";
 
 type I18nContextValue = {
@@ -49,7 +51,7 @@ const matchLocale = (value: string): Locale | undefined => {
 
 const resolveInitialLocale = (): Locale => {
   if (typeof window !== "undefined") {
-    const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+    const stored = readPreference(LOCALE_STORAGE_KEY);
     if (stored) {
       const matchedStored = matchLocale(stored);
       if (matchedStored) {
@@ -99,7 +101,7 @@ export const I18nProvider = ({ children }: PropsWithChildren) => {
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next);
     if (typeof window !== "undefined") {
-      window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
+      writePreference(LOCALE_STORAGE_KEY, next);
     }
   }, []);
 

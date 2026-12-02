@@ -34,6 +34,9 @@ npm run preview
 # Code quality checks
 npm run lint
 npm run typecheck
+
+# Frontend regression tests (Node 20+; uses the declared TypeScript dependency)
+npm test
 ```
 
 1. **Configure the environment**: Open **Environment Settings**, create or paste a persistent token, and save it for global reuse. Tokens expire automatically if unused for 720 hours.

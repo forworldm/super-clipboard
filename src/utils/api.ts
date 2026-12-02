@@ -1,4 +1,6 @@
-import { ClipType, RemoteClip } from "../store/useClipboardStore";
+import type { ClipType, RemoteClip } from "../types/clipboard";
+
+import { withTimeout } from "./async";
 
 const API_BASE = "/api";
 
@@ -46,67 +48,66 @@ type CreateClipPayload = {
 };
 
 const request = async <T>(input: RequestInfo, init?: RequestInit): Promise<T> => {
-  const response = await fetch(input, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...init?.headers
-    }
-  });
-
-  if (!response.ok) {
-    let detail: unknown = null;
-    try {
-      detail = await response.json();
-    } catch (error) {
-      detail = await response.text();
-    }
-    const payload = typeof detail === "string" ? { message: detail } : (detail as Record<string, unknown>);
-    const data = payload as { detail?: unknown; error?: unknown; message?: unknown };
-    const message =
-      typeof data.detail === "string"
-        ? data.detail
-        : typeof data.error === "string"
-        ? data.error
-        : typeof data.message === "string"
-        ? data.message
-        : "请求失败";
-    const error = new Error(message);
-    throw error;
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
   }
-
-  return (await response.json()) as T;
+  return withTimeout((signal) => requestRaw<T>(input, {
+    ...init, headers, signal
+  }), 30_000, init?.signal ?? undefined);
 };
 
-const mapClip = (clip: ApiClip): RemoteClip => ({
-  id: clip.id,
-  type: clip.type,
-  createdAt: clip.createdAt,
-  expiresAt: clip.expiresAt,
-  maxDownloads: clip.maxDownloads,
-  downloadCount: clip.downloadCount,
-  accessCode: clip.accessCode ?? undefined,
-  accessToken: clip.accessToken ?? undefined,
-  payload: {
-    text: clip.payload?.text ?? null,
-    file: clip.payload?.file ?? null
-  },
-  directUrl: clip.directUrl ?? undefined
-});
+const mapClip = (clip: ApiClip): RemoteClip => {
+  const optionalString = (value: unknown) => value == null || typeof value === "string";
+  const file = clip?.payload?.file;
+  if (!clip || typeof clip.id !== "string" || !clip.id ||
+      !["text", "file"].includes(clip.type) ||
+      ![clip.createdAt, clip.expiresAt, clip.maxDownloads, clip.downloadCount]
+        .every((value) => Number.isSafeInteger(value) && value >= 0) || clip.maxDownloads < 1 ||
+      !clip.payload || typeof clip.payload !== "object" || Array.isArray(clip.payload) ||
+      !optionalString(clip.payload.text) || !optionalString(clip.accessCode) ||
+      !optionalString(clip.accessToken) || !optionalString(clip.directUrl) ||
+      (file != null && (typeof file !== "object" || typeof file.name !== "string" ||
+        typeof file.type !== "string" || typeof file.downloadUrl !== "string" ||
+        !Number.isSafeInteger(file.size) || file.size < 0))) {
+    throw new Error("服务端返回的片段格式无效");
+  }
+  return {
+    id: clip.id,
+    type: clip.type,
+    createdAt: clip.createdAt,
+    expiresAt: clip.expiresAt,
+    maxDownloads: clip.maxDownloads,
+    downloadCount: clip.downloadCount,
+    accessCode: clip.accessCode ?? undefined,
+    accessToken: clip.accessToken ?? undefined,
+    payload: {
+      text: clip.payload?.text ?? null,
+      file: clip.payload?.file ?? null
+    },
+    directUrl: clip.directUrl ?? undefined
+  };
+};
 
-export const listRemoteClips = async (environmentId: string): Promise<RemoteClip[]> => {
+export const listRemoteClips = async (
+  environmentId: string,
+  signal?: AbortSignal
+): Promise<RemoteClip[]> => {
   const data = await request<{ items: ApiClip[] }>(
-    `${API_BASE}/clips?environmentId=${encodeURIComponent(environmentId)}`
+    `${API_BASE}/clips?environmentId=${encodeURIComponent(environmentId)}`,
+    { signal }
   );
   return data.items.map(mapClip);
 };
 
 export const createRemoteClip = async (
-  payload: CreateClipPayload
+  payload: CreateClipPayload,
+  signal?: AbortSignal
 ): Promise<RemoteClip> => {
   const data = await request<ApiClip>(`${API_BASE}/clips`, {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
   return mapClip(data);
 };
@@ -140,7 +141,7 @@ export type UploadInitResponse = {
   mimeType: string;
   expiresAt: number;
   // "active" for fresh uploads; "completed" when an idempotent init replay
-  // lands on an already-merged session (client should call complete as-is,
+  // lands on a completed session (client should call complete as-is,
   // which replays the previously created clip instead of re-creating one).
   status: string;
   // Populated on idempotent replays (already-received chunk indices);
@@ -169,7 +170,8 @@ export type UploadChunkResponse = {
   index: number;
   receivedCount: number;
   totalChunks: number;
-  receivedChunks: number[];
+  progress?: "summary" | "full";
+  receivedChunks?: number[];
   complete: boolean;
 };
 
@@ -184,6 +186,8 @@ export type UploadHttpError = Error & {
   // Set by the client when a chunk PUT was aborted by its own timeout (as
   // opposed to a user cancel), so the UI can tell the two apart.
   timeout?: boolean;
+  retryAfterMs?: number;
+  completionUncertain?: boolean;
 };
 
 export const asUploadHttpError = (error: unknown): UploadHttpError => {
@@ -229,20 +233,20 @@ const requestRaw = async <T>(
   input: RequestInfo,
   init?: RequestInit
 ): Promise<T> => {
-  const response = await fetch(input, init);
+  const response = await fetch(input, { cache: "no-store", ...init });
   if (!response.ok) {
-    let detail: unknown = null;
+    // Read the body once: response.json() consumes even an invalid JSON body.
+    const text = await response.text();
+    let detail: unknown = text;
     try {
-      detail = await response.json();
+      detail = JSON.parse(text);
     } catch {
-      try {
-        detail = await response.text();
-      } catch {
-        detail = null;
-      }
+      // Proxies may return plain text or an HTML error page.
     }
     const payload =
-      typeof detail === "string" ? { message: detail } : (detail as Record<string, unknown> | null);
+      typeof detail === "string"
+        ? { message: detail }
+        : detail && typeof detail === "object" ? detail : {};
     const data = (payload ?? {}) as {
       detail?: unknown;
       Detail?: unknown;
@@ -257,23 +261,30 @@ const requestRaw = async <T>(
         : Array.isArray(rawDetail)
         ? JSON.stringify(rawDetail)
         : "请求失败";
-    const error = new Error(message) as Error & {
-      status?: number;
-      missing?: number[];
-    };
+    const error = new Error(message || `请求失败 (${response.status})`) as UploadHttpError;
     error.status = response.status;
+    const retryAfter = response.headers.get("Retry-After");
+    if (retryAfter) {
+      const seconds = /^\d+(\.\d+)?$/.test(retryAfter) ? Number(retryAfter) : NaN;
+      const delay = Number.isFinite(seconds)
+        ? seconds * 1000
+        : Date.parse(retryAfter) - Date.now();
+      if (Number.isFinite(delay)) error.retryAfterMs = Math.max(0, Math.min(60_000, delay));
+    }
     if (Array.isArray(data.missing)) {
       error.missing = (data.missing as unknown[]).filter(
-        (v): v is number => typeof v === "number"
+        (v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
       );
     }
     throw error;
   }
+  if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 };
 
 export const initFileUpload = async (
-  params: UploadInitParams
+  params: UploadInitParams,
+  opts?: { signal?: AbortSignal }
 ): Promise<UploadInitResponse> => {
   // environmentId + expiresAt are mandatory server-side: every upload becomes a
   // file clip and a clip needs an owner and an expiry.
@@ -296,17 +307,20 @@ export const initFileUpload = async (
   return requestRaw<UploadInitResponse>(`${API_BASE}/uploads/init`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: opts?.signal
   });
 };
 
 export const getUploadInfo = async (
-  uploadId: string
+  uploadId: string,
+  opts?: { signal?: AbortSignal }
 ): Promise<UploadInfoResponse> => {
   // The resume probe needs `status` too: 404/410 mean the session is gone,
   // while 409/others are only informative for the caller.
   return requestRaw<UploadInfoResponse>(
-    `${API_BASE}/uploads/${encodeURIComponent(uploadId)}`
+    `${API_BASE}/uploads/${encodeURIComponent(uploadId)}`,
+    { signal: opts?.signal }
   );
 };
 
@@ -333,7 +347,7 @@ export const uploadChunkBytes = async (
     throw error;
   }
   return requestRaw<UploadChunkResponse>(
-    `${API_BASE}/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
+    `${API_BASE}/uploads/${encodeURIComponent(uploadId)}/chunks/${index}?progress=summary`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/octet-stream" },
@@ -343,7 +357,7 @@ export const uploadChunkBytes = async (
   );
 };
 
-// completeUpload assembles the chunks and inserts the file clip, using the clip
+// completeUpload publishes the file clip, using the clip
 // params frozen at init. It carries NO body: there is no file-only mode, and
 // re-sending params here would be ignored anyway.
 export const completeUpload = async (
@@ -360,11 +374,15 @@ export const completeUpload = async (
   return mapClip(data);
 };
 
-export const abortFileUpload = async (uploadId: string): Promise<void> => {
+export const abortFileUpload = async (
+  uploadId: string,
+  opts?: { signal?: AbortSignal }
+): Promise<void> => {
   // A completed or completing session cannot be aborted (409): that is not an
   // error for the caller, which only uses abort as best-effort cleanup.
   await requestRaw<{ ok: boolean }>(`${API_BASE}/uploads/${encodeURIComponent(uploadId)}`, {
-    method: "DELETE"
+    method: "DELETE",
+    signal: opts?.signal
   });
 };
 
@@ -384,7 +402,7 @@ export const registerPersistentToken = async (
 
 export const deleteRemoteClip = async (clipId: string, environmentId: string): Promise<void> => {
   await request(
-    `${API_BASE}/clips/${clipId}?environmentId=${encodeURIComponent(environmentId)}`,
+    `${API_BASE}/clips/${encodeURIComponent(clipId)}?environmentId=${encodeURIComponent(environmentId)}`,
     {
       method: "DELETE"
     }
@@ -396,7 +414,7 @@ export const fetchRemoteClip = async (
   environmentId: string
 ): Promise<RemoteClip> => {
   const data = await request<ApiClip>(
-    `${API_BASE}/clips/${clipId}?environmentId=${encodeURIComponent(environmentId)}`
+    `${API_BASE}/clips/${encodeURIComponent(clipId)}?environmentId=${encodeURIComponent(environmentId)}`
   );
   return mapClip(data);
 };
@@ -406,7 +424,7 @@ export const incrementRemoteClip = async (
   environmentId: string
 ): Promise<{ clip: RemoteClip; removed: boolean }> => {
   const data = await request<{ clip: ApiClip; removed: boolean }>(
-    `${API_BASE}/clips/${clipId}/download?environmentId=${encodeURIComponent(environmentId)}`,
+    `${API_BASE}/clips/${encodeURIComponent(clipId)}/download?environmentId=${encodeURIComponent(environmentId)}`,
     {
       method: "POST"
     }
@@ -417,6 +435,16 @@ export const incrementRemoteClip = async (
   };
 };
 
-export const fetchAppConfig = async (): Promise<AppConfig> => {
-  return request<AppConfig>(`${API_BASE}/config`);
+export const fetchAppConfig = async (signal?: AbortSignal): Promise<AppConfig> => {
+  const value = await request<AppConfig>(`${API_BASE}/config`, { signal });
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      (value.captchaProvider != null &&
+       (typeof value.captchaProvider !== "string" ||
+        !["", "turnstile", "recaptcha"].includes(value.captchaProvider))) ||
+      (value.captchaSiteKey != null && typeof value.captchaSiteKey !== "string") ||
+      [value.maxFileSizeBytes, value.uploadChunkSizeBytes, value.uploadSessionTTLSeconds]
+        .some((n) => n !== undefined && (!Number.isSafeInteger(n) || n <= 0))) {
+    throw new Error("服务端配置格式无效");
+  }
+  return value;
 };

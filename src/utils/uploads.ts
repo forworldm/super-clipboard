@@ -9,7 +9,8 @@ import {
   type UploadHttpError,
   type UploadInfoResponse
 } from "./api";
-import type { RemoteClip } from "../store/useClipboardStore";
+import type { RemoteClip } from "../types/clipboard";
+import { abortableDelay, throwIfAborted, withTimeout } from "./async";
 
 // ---------------------------------------------------------------------------
 // Client half of the CURRENT server protocol.
@@ -37,7 +38,7 @@ import type { RemoteClip } from "../store/useClipboardStore";
 // ---------------------------------------------------------------------------
 
 export const calcTotalChunks = (fileSize: number, chunkSize: number): number => {
-  if (!Number.isFinite(fileSize) || !Number.isFinite(chunkSize)) return 0;
+  if (!Number.isSafeInteger(fileSize) || !Number.isSafeInteger(chunkSize)) return 0;
   if (fileSize <= 0 || chunkSize <= 0) return 0;
   return Math.ceil(fileSize / chunkSize);
 };
@@ -81,17 +82,17 @@ export const verifyChunkPlan = (plan: {
   totalChunks: number;
 }): string | null => {
   const { fileSize, chunkSize, totalChunks } = plan;
-  if (!Number.isFinite(fileSize) || fileSize < 0) {
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0) {
     return "文件大小无效";
   }
-  if (!Number.isFinite(totalChunks) || totalChunks < 0) {
+  if (!Number.isSafeInteger(totalChunks) || totalChunks < 0) {
     return "服务端返回的分片数量无效";
+  }
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    return "服务端返回的分片大小无效";
   }
   if (fileSize === 0) {
     return totalChunks === 0 ? null : "服务端返回的分片计划与文件大小不一致";
-  }
-  if (!Number.isFinite(chunkSize) || chunkSize <= 0) {
-    return "服务端返回的分片大小无效";
   }
   if (totalChunks !== calcTotalChunks(fileSize, chunkSize)) {
     return "服务端返回的分片数量与文件大小不一致";
@@ -116,7 +117,7 @@ export const normalizeIndices = (values: unknown, totalChunks?: number): number[
   if (!Array.isArray(values)) return [];
   const seen = new Set<number>();
   for (const value of values) {
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
     if (totalChunks !== undefined && value >= totalChunks) continue;
     seen.add(value);
   }
@@ -127,7 +128,7 @@ export const getMissingIndices = (
   totalChunks: number,
   received: number[]
 ): number[] => {
-  if (totalChunks <= 0) return [];
+  if (!Number.isSafeInteger(totalChunks) || totalChunks <= 0) return [];
   const seen = new Set(received);
   const out: number[] = [];
   for (let i = 0; i < totalChunks; i += 1) {
@@ -141,16 +142,8 @@ export const getMissingIndices = (
 export const deriveChunkState = (
   info: UploadInfoResponse
 ): { received: number[]; missing: number[] } => {
-  const total = Number.isFinite(info.totalChunks) ? Math.max(0, info.totalChunks) : 0;
-  const received = normalizeIndices(info.receivedChunks, total);
-  const reported = Array.isArray(info.missingChunks)
-    ? normalizeIndices(info.missingChunks, total)
-    : null;
-  return {
-    received,
-    missing:
-      reported && reported.length > 0 ? reported : getMissingIndices(total, received)
-  };
+  const received = normalizeIndices(info.receivedChunks, info.totalChunks);
+  return { received, missing: getMissingIndices(info.totalChunks, received) };
 };
 
 export const backoffDelayMs = (attempt: number): number => {
@@ -166,17 +159,23 @@ export const buildResumeKey = (params: {
   filename: string;
   fileSize: number;
   lastModified: number;
-  // Clip params are frozen server-side at init, so the resume slot must be
-  // keyed by the access mode too: switching from a short code to a token (or
-  // changing the code) has to start a NEW session instead of replaying one
-  // whose frozen params can never succeed again.
+  fingerprint?: string;
+  mimeType?: string;
   accessCode?: string;
   accessToken?: string;
-}): string => {
-  const { environmentId, filename, fileSize, lastModified } = params;
-  const access = `${params.accessCode ?? ""}|${params.accessToken ? "token" : ""}`;
-  return `super-clipboard::upload:${environmentId}::${filename}::${fileSize}::${lastModified}::${access}`;
-};
+  maxDownloads?: number;
+  expiresAt?: number;
+  expiryDurationMs?: number;
+}): string =>
+  `super-clipboard::upload:v2:${JSON.stringify([
+    params.environmentId, params.filename, params.fileSize, params.lastModified,
+    params.fingerprint ?? null, params.mimeType ?? null,
+    params.accessCode ?? null, params.accessToken ?? null,
+    params.maxDownloads ?? null,
+    params.expiryDurationMs === undefined
+      ? ["absolute", params.expiresAt ?? null]
+      : ["duration", params.expiryDurationMs]
+  ])}`;
 
 export type ChunkFailureKind =
   // 409 + `missing`: the byte container was lost/resized and every receipt was
@@ -221,7 +220,7 @@ export type CompleteFailureKind =
 
 export const classifyCompleteFailure = (error: unknown): CompleteFailureKind => {
   const { status, missing } = asUploadHttpError(error);
-  if (Array.isArray(missing) && missing.length > 0) return "missing";
+  if ((status === 400 || status === 409) && Array.isArray(missing) && missing.length > 0) return "missing";
   if (status === 409) return "conflict";
   if (status === 400 || status === 401 || status === 403 || status === 422) {
     return "unrecoverable";
@@ -248,46 +247,57 @@ export const isRetryableUploadError = (error: unknown): boolean =>
 // Resume persistence (localStorage) for network-drop / page-reload resume.
 // ---------------------------------------------------------------------------
 
-type StoredResume = { uploadId: string; requestId: string };
+type StoredResume = { uploadId: string | null; requestId: string; expiresAt: number };
 
-const readStoredResume = (key: string): StoredResume | null => {
+// Keep retries idempotent even when storage is unavailable in private mode.
+const memoryResume = new Map<string, StoredResume | null>();
+const activeUploads = new Set<string>();
+const fileIdentities = new WeakMap<File, string>();
+let nextFileIdentity = 0;
+
+const readStoredResume = (key: string, persistent = true): StoredResume | null => {
+  if (memoryResume.has(key)) return memoryResume.get(key) ?? null;
+  if (!persistent) return null;
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return null;
-    // Legacy shape: a plain uploadId string.
-    if (raw.startsWith("{")) {
-      const parsed = JSON.parse(raw) as Partial<StoredResume>;
-      if (typeof parsed.uploadId === "string" && parsed.uploadId) {
-        return {
-          uploadId: parsed.uploadId,
-          requestId:
-            typeof parsed.requestId === "string" && parsed.requestId
-              ? parsed.requestId
-              : ""
-        };
-      }
-      return null;
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object") return null;
+    const parsed = value as Partial<StoredResume>;
+    if ((parsed.uploadId === null || typeof parsed.uploadId === "string") &&
+        typeof parsed.requestId === "string" && parsed.requestId &&
+        typeof parsed.expiresAt === "number" && Number.isSafeInteger(parsed.expiresAt)) {
+      return parsed as StoredResume;
     }
-    const trimmed = raw.trim();
-    return trimmed ? { uploadId: trimmed, requestId: "" } : null;
-  } catch {
     return null;
+  } catch {
+    return memoryResume.get(key) ?? null;
   }
 };
 
-const writeStoredResume = (key: string, value: StoredResume): void => {
+const rememberResume = (key: string, value: StoredResume | null): void => {
+  if (memoryResume.size >= 100) memoryResume.delete(memoryResume.keys().next().value as string);
+  memoryResume.set(key, value);
+};
+
+const writeStoredResume = (key: string, value: StoredResume, persistent = true): void => {
+  if (!persistent) { rememberResume(key, value); return; }
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
+    memoryResume.delete(key);
   } catch {
-    // ignore quota/private-mode failures; resume just won't survive reload
+    rememberResume(key, value);
   }
 };
 
-export const clearStoredUploadId = (key: string): void => {
+export const clearStoredUploadId = (key: string, persistent = true): void => {
+  memoryResume.delete(key);
+  if (!persistent) return;
   try {
     window.localStorage.removeItem(key);
   } catch {
-    // ignore
+    // Hide a stale persistent record for the rest of this page's lifetime.
+    rememberResume(key, null);
   }
 };
 
@@ -297,23 +307,40 @@ const makeRequestId = (): string => {
   return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 };
 
-// ---------------------------------------------------------------------------
-// Chunked uploader.
-// ---------------------------------------------------------------------------
+// Hash bounded blocks before adopting receipts from a previous File handle.
+// Equal names, sizes, and modification times alone do not identify file bytes.
+export const fingerprintFile = async (file: File, signal?: AbortSignal): Promise<string> => {
+  throwIfAborted(signal);
+  const cached = fileIdentities.get(file);
+  if (cached) return cached;
+  if (!globalThis.crypto?.subtle) {
+    // Without Web Crypto, reuse is restricted to this exact File object.
+    let identity = fileIdentities.get(file);
+    if (!identity) {
+      identity = `object:${makeRequestId()}:${++nextFileIdentity}`;
+      fileIdentities.set(file, identity);
+    }
+    return identity;
+  }
+  const blockSize = 1024 * 1024;
+  let digest: ArrayBuffer = new ArrayBuffer(32);
+  for (let offset = 0; offset < file.size; offset += blockSize) {
+    throwIfAborted(signal);
+    const block = await file.slice(offset, offset + blockSize).arrayBuffer();
+    const input = new Uint8Array(32 + block.byteLength);
+    input.set(new Uint8Array(digest));
+    input.set(new Uint8Array(block), 32);
+    digest = await globalThis.crypto.subtle.digest("SHA-256", input);
+  }
+  throwIfAborted(signal);
+  const fingerprint = Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, "0")).join("");
+  fileIdentities.set(file, fingerprint);
+  return fingerprint;
+};
 
 export type UploadStatus =
-  | "initializing"
-  | "resuming"
-  | "uploading"
-  | "retrying"
-  // The server dropped its receipts (lost/resized container) and asked for the
-  // named ranges again: the session survives, progress restarts.
-  | "restarting"
-  // Every range is written; COMPLETE only inserts the clip row (no merge).
-  | "finalizing"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  | "initializing" | "resuming" | "uploading" | "retrying" | "restarting"
+  | "finalizing" | "completed" | "failed" | "cancelled";
 
 export type UploadProgress = {
   uploadId: string | null;
@@ -331,12 +358,10 @@ export type UploadProgress = {
 export type ChunkedUploadOptions = {
   file: File;
   filename?: string;
-  // Every upload is a file clip: the params (environmentId + expiresAt, plus
-  // optional maxDownloads/accessCode/accessToken) travel with INIT, are
-  // validated before any chunk consumes storage and are stored on the session.
-  // /complete replays them and never accepts them again.
   clip: UploadClipParams;
-  // Captcha is verified once at INIT (before any chunk consumes storage).
+  // Match the user's requested lifetime across reloads, but retain the
+  // original absolute expiry when resuming a session with frozen parameters.
+  expiryDurationMs?: number;
   captchaToken?: string;
   captchaProvider?: "turnstile" | "recaptcha";
   concurrency?: number;
@@ -347,523 +372,307 @@ export type ChunkedUploadOptions = {
   onProgress?: (p: UploadProgress) => void;
 };
 
-// Bounded loops: a container reset (409 + missing) may repeat, and COMPLETE may
-// have to answer conflicts a few times, but never forever.
 const MAX_CHUNK_ROUNDS = 3;
-const MAX_COMPLETE_ATTEMPTS = 4;
+const MAX_COMPLETE_RETRIES = 4;
 const SESSION_POLL_ATTEMPTS = 8;
 
-const throwIfAborted = (signal?: AbortSignal): void => {
-  if (signal?.aborted) {
-    throw new DOMException("Upload cancelled", "AbortError");
-  }
-};
+const makeStatusError = (message: string, status = 400): UploadHttpError =>
+  Object.assign(new Error(message), { status });
 
-const makeStatusError = (message: string, status: number): UploadHttpError => {
-  const error = new Error(message) as UploadHttpError;
-  error.status = status;
-  return error;
-};
+const retryDelay = (error: unknown, attempt: number): number =>
+  Math.max(backoffDelayMs(attempt), asUploadHttpError(error).retryAfterMs ?? 0);
 
-const fetchChunkWithTimeout = async (
-  uploadId: string,
-  index: number,
-  blob: Blob,
-  expectedBytes: number,
-  timeoutMs: number,
-  parentSignal?: AbortSignal
-): Promise<Awaited<ReturnType<typeof uploadChunkBytes>>> => {
-  const ctrl = new AbortController();
-  const onParentAbort = (): void => ctrl.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) ctrl.abort();
-    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
-  }
-  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await uploadChunkBytes(uploadId, index, blob, {
-      signal: ctrl.signal,
-      expectedBytes
-    });
-  } catch (error) {
-    // Distinguish timeout-abort from user-cancel for better messages.
-    if (ctrl.signal.aborted && !parentSignal?.aborted) {
-      const timeoutErr = new Error(`chunk ${index} timeout`) as UploadHttpError;
-      timeoutErr.timeout = true;
-      throw timeoutErr;
-    }
-    throw error;
-  } finally {
-    window.clearTimeout(timer);
-    parentSignal?.removeEventListener("abort", onParentAbort);
-  }
-};
+type RoundOutcome = { kind: "done" } | { kind: "error"; error: unknown };
 
-type RoundOutcome =
-  | { kind: "done" }
-  | { kind: "reset"; missing: number[] }
-  | { kind: "completed" }
-  | { kind: "gone"; error: unknown }
-  | { kind: "failed"; error: unknown };
-
-export const uploadFileChunked = async (
-  options: ChunkedUploadOptions
-): Promise<RemoteClip> => {
+export const uploadFileChunked = async (options: ChunkedUploadOptions): Promise<RemoteClip> => {
   const {
-    file,
-    clip,
-    concurrency = 3,
-    chunkTimeoutMs = 30_000,
-    maxRetries = 3,
-    completeTimeoutMs = 90_000,
-    signal,
-    onProgress
+    file, signal, onProgress, maxRetries = 3,
+    chunkTimeoutMs = 30_000, completeTimeoutMs = 90_000
   } = options;
-  const environmentId = (clip.environmentId ?? "").trim();
-  if (!environmentId) {
-    // The server rejects an ownerless upload (a nameless clip without an
-    // environment could never be listed again), so fail early & clearly.
-    throw new Error("environmentId 缺失，无法创建文件片段");
+  throwIfAborted(signal);
+  const environmentId = options.clip.environmentId.trim();
+  if (!environmentId) throw makeStatusError("environmentId 缺失，无法创建文件片段");
+  if (!Number.isSafeInteger(file.size) || file.size < 0) throw makeStatusError("文件大小无效");
+  if (!Number.isSafeInteger(options.clip.expiresAt) || options.clip.expiresAt <= Date.now()) {
+    throw makeStatusError("过期时间必须晚于当前时间");
   }
-  if (!Number.isFinite(clip.expiresAt) || clip.expiresAt <= Date.now()) {
-    throw new Error("过期时间必须晚于当前时间");
+  const requestedConcurrency = options.concurrency ?? 3;
+  if (!Number.isInteger(requestedConcurrency) || requestedConcurrency < 1 ||
+      !Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10 ||
+      ![chunkTimeoutMs, completeTimeoutMs].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647) ||
+      (options.expiryDurationMs !== undefined &&
+       (!Number.isSafeInteger(options.expiryDurationMs) || options.expiryDurationMs <= 0))) {
+    throw makeStatusError("上传并发、重试次数或超时配置无效");
   }
-  const filename = (options.filename ?? file.name ?? "").trim() || "uploaded";
+  const concurrency = Math.min(4, requestedConcurrency);
+  const filename = (options.filename ?? file.name).trim() || "uploaded";
   const mimeType = file.type || "application/octet-stream";
-  const totalBytes = file.size;
+  const fingerprint = await fingerprintFile(file, signal);
+  const persistentResume = !fingerprint.startsWith("object:");
   const resumeKey = buildResumeKey({
-    environmentId,
-    filename,
-    fileSize: totalBytes,
-    lastModified: (file as File).lastModified ?? 0,
-    accessCode: clip.accessCode,
-    accessToken: clip.accessToken
+    ...options.clip, environmentId, filename, mimeType,
+    fileSize: file.size, lastModified: file.lastModified, fingerprint,
+    expiryDurationMs: options.expiryDurationMs
   });
 
-  // -- mutable upload state -------------------------------------------------
-  let uploadId: string | null = null;
-  let chunkSize = 0;
-  let totalChunks = 0;
-  let receivedSet = new Set<number>();
-  let resumeRound = 0;
-  let completeAttempts = 0;
-  let cancelled = false;
+  const perform = async (): Promise<RemoteClip> => {
+    if (activeUploads.has(resumeKey)) throw makeStatusError("此文件正在上传，请等待或先取消现有上传", 409);
+    let uploadId: string | null = null;
+    let chunkSize = 0;
+    let totalChunks = 0;
+    let received = new Set<number>();
+    let uploadedBytes = 0;
+    let stored = readStoredResume(resumeKey, persistentResume);
+    let requestId = stored?.requestId ?? makeRequestId();
+    let frozenExpiresAt = stored?.expiresAt ?? options.clip.expiresAt;
+    let finished = false;
+    let completeStarted = false;
 
-  const emit = (p: UploadProgress): void => {
-    try {
-      onProgress?.(p);
-    } catch {
-      // never let progress callbacks break the upload
-    }
-  };
-
-  const uploadedBytesFor = (): number => {
-    let n = 0;
-    for (const idx of receivedSet) {
-      const { start, end } = getChunkRange(idx, chunkSize, totalBytes);
-      n += Math.max(0, end - start);
-    }
-    return n;
-  };
-
-  const percentFor = (): number =>
-    totalBytes === 0 ? 100 : Math.min(100, Math.round((uploadedBytesFor() / totalBytes) * 100));
-
-  const emitProgress = (
-    status: UploadStatus,
-    extra?: Pick<UploadProgress, "attempt" | "maxAttempts" | "failedIndex">
-  ): void => {
-    emit({
-      uploadId,
-      uploadedBytes: uploadedBytesFor(),
-      totalBytes,
-      uploadedChunks: receivedSet.size,
-      totalChunks,
-      percent: percentFor(),
-      status,
-      ...extra
-    });
-  };
-
-  const delay = (ms: number): Promise<void> =>
-    new Promise((resolve) => window.setTimeout(resolve, ms));
-
-  // Rolls a doomed session back: best-effort DELETE (releases the reservation
-  // and deletes the pre-allocated file immediately) plus dropping the resume
-  // slot so the next attempt re-inits with fresh params.
-  const discardResumeState = async (): Promise<void> => {
-    if (uploadId) {
+    const emit = (status: UploadStatus, extra?: Partial<UploadProgress>): void => {
       try {
-        await abortFileUpload(uploadId);
-      } catch {
-        // best effort: the TTL sweep reaps it
-      }
-    }
-    clearStoredUploadId(resumeKey);
-  };
-
-  const abortUpload = async (): Promise<never> => {
-    try {
-      if (uploadId) await abortFileUpload(uploadId);
-    } catch {
-      // ignore: TTL worker will reap it
-    }
-    clearStoredUploadId(resumeKey);
-    emitProgress("cancelled");
-    throw new DOMException("Upload cancelled", "AbortError");
-  };
-
-  // 409 on INIT = the (environmentId, requestId) idempotency key is still held
-  // by a session that is mid-complete; the very same request succeeds once that
-  // row reaches a terminal state.
-  const initUploadWithConflictRetry = async (
-    params: Parameters<typeof initFileUpload>[0],
-    attempts: number
-  ): Promise<Awaited<ReturnType<typeof initFileUpload>>> => {
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await initFileUpload(params);
-      } catch (error) {
-        const status = asUploadHttpError(error).status;
-        if (status === 409 && attempt <= attempts) {
-          await delay(backoffDelayMs(attempt));
-          continue;
-        }
-        throw error;
-      }
-    }
-  };
-
-  // Probe used when a chunk PUT answers 409 without `missing`: the status alone
-  // says whether to replay complete, wait, or retry the range.
-  const resolveSessionConflict = async (
-    id: string
-  ): Promise<"completed" | "active" | "gone" | "unknown"> => {
-    for (let poll = 0; poll < SESSION_POLL_ATTEMPTS; poll += 1) {
-      try {
-        const info = await getUploadInfo(id);
-        if (info.status === "completed") return "completed";
-        if (info.status === "active") return "active";
-        if (info.status !== "completing") return "unknown";
-      } catch (error) {
-        const status = asUploadHttpError(error).status;
-        if (status === 404 || status === 410) return "gone";
-        return "unknown";
-      }
-      await delay(Math.min(2000, 500 * (poll + 1)));
-    }
-    return "unknown";
-  };
-
-  const doComplete = async (): Promise<RemoteClip> => {
-    const completeCtrl = new AbortController();
-    const onParentAbort = (): void => completeCtrl.abort();
-    if (signal) {
-      if (signal.aborted) completeCtrl.abort();
-      else signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    const completeTimer = window.setTimeout(() => completeCtrl.abort(), completeTimeoutMs);
-    try {
-      return await completeUpload(uploadId as string, { signal: completeCtrl.signal });
-    } finally {
-      window.clearTimeout(completeTimer);
-      signal?.removeEventListener("abort", onParentAbort);
-    }
-  };
-
-  // -- Phase 1: init or resume (server generates uploadId/chunkSize) ---------
-  emit({
-    uploadId: null,
-    uploadedBytes: 0,
-    totalBytes,
-    uploadedChunks: 0,
-    totalChunks: 0,
-    percent: 0,
-    status: "initializing"
-  });
-
-  const stored = readStoredResume(resumeKey);
-  let requestId = stored?.requestId ?? "";
-  let resumed = false;
-
-  const adoptServerState = (info: UploadInfoResponse): void => {
-    uploadId = info.uploadId;
-    chunkSize = info.chunkSize;
-    totalChunks = info.totalChunks;
-    receivedSet = new Set(deriveChunkState(info).received);
-  };
-
-  if (stored?.uploadId && !requestId) {
-    // Legacy resume state (uploadId only): resume via GET /uploads/{id}. Its
-    // progress comes from the DB (receivedChunks/missingChunks), so adopting it
-    // needs no chunk-directory scan.
-    try {
-      const info = await getUploadInfo(stored.uploadId);
-      if (
-        info.status === "active" &&
-        info.fileSize === totalBytes &&
-        info.filename === filename &&
-        info.expiresAt > Date.now()
-      ) {
-        adoptServerState(info);
-        resumed = true;
-      } else if (info.status === "completed") {
-        clearStoredUploadId(resumeKey);
-      } else {
-        clearStoredUploadId(resumeKey);
-      }
-    } catch {
-      clearStoredUploadId(resumeKey);
-    }
-    throwIfAborted(signal);
-  }
-
-  if (!uploadId) {
-    if (!requestId) requestId = makeRequestId();
-    const init = await initUploadWithConflictRetry(
-      {
-        filename,
-        fileSize: totalBytes,
-        mimeType,
-        environmentId,
-        requestId,
-        captchaToken: options.captchaToken,
-        captchaProvider: options.captchaProvider,
-        // Clip params: validated + persisted server-side at init, replayed by
-        // complete (which never accepts them again).
-        expiresAt: clip.expiresAt,
-        maxDownloads: clip.maxDownloads,
-        accessCode: clip.accessCode,
-        accessToken: clip.accessToken
-      },
-      maxRetries
-    );
-    uploadId = init.uploadId;
-    chunkSize = init.chunkSize;
-    totalChunks = init.totalChunks;
-    if (init.fileSize !== totalBytes) {
-      await discardResumeState();
-      throw makeStatusError("服务端返回的文件大小与本地文件不一致，请重新选择文件", 400);
-    }
-    const planError = verifyChunkPlan({ fileSize: totalBytes, chunkSize, totalChunks });
-    if (planError) {
-      await discardResumeState();
-      throw makeStatusError(planError, 400);
-    }
-    receivedSet = new Set(normalizeIndices(init.receivedChunks, totalChunks));
-    writeStoredResume(resumeKey, { uploadId, requestId });
-    // A replayed init may report "completed" (the previous run finished but its
-    // complete-response never reached us): skip straight to complete, which
-    // replays the existing clip instead of creating a duplicate.
-    resumed = resumed || receivedSet.size > 0;
-  }
-
-  emitProgress(resumed ? "resuming" : "uploading");
-
-  // -- Phase 2: PUT the missing ranges --------------------------------------
-  const putChunkWithRetry = async (
-    index: number,
-    blob: Blob,
-    expectedBytes: number,
-    setOutcome: (outcome: RoundOutcome) => void,
-    hasOutcome: () => boolean
-  ): Promise<void> => {
-    for (let attempt = 1; ; attempt += 1) {
-      throwIfAborted(signal);
-      if (hasOutcome()) return;
-      try {
-        await fetchChunkWithTimeout(
-          uploadId as string,
-          index,
-          blob,
-          expectedBytes,
-          chunkTimeoutMs,
-          signal
-        );
-        return;
-      } catch (error) {
-        if (signal?.aborted) {
-          cancelled = true;
-          return;
-        }
-        const kind = classifyChunkFailure(error);
-        if (kind === "reset") {
-          // The container was recreated and every receipt dropped: the answer
-          // names the ranges to send again (all of them in that case).
-          const missing = normalizeIndices(
-            asUploadHttpError(error).missing,
-            totalChunks
-          );
-          setOutcome({ kind: "reset", missing });
-          return;
-        }
-        if (kind === "session") {
-          const resolution = await resolveSessionConflict(uploadId as string);
-          if (resolution === "completed") {
-            setOutcome({ kind: "completed" });
-            return;
-          }
-          if (resolution === "gone") {
-            setOutcome({ kind: "gone", error });
-            return;
-          }
-          // "active" = a failed complete rolled the session back (params can
-          // still be fixed by retrying), "unknown" = still busy or a flaky
-          // probe. Both are worth another PUT inside the retry budget.
-          if (attempt > maxRetries) {
-            setOutcome({ kind: "failed", error });
-            return;
-          }
-          emitProgress("retrying", {
-            attempt,
-            maxAttempts: maxRetries + 1,
-            failedIndex: index
-          });
-          await delay(backoffDelayMs(attempt));
-          continue;
-        }
-        if (kind === "gone") {
-          setOutcome({ kind: "gone", error });
-          return;
-        }
-        if (kind === "fatal") {
-          setOutcome({ kind: "failed", error });
-          return;
-        }
-        if (attempt > maxRetries) {
-          setOutcome({ kind: "failed", error });
-          return;
-        }
-        emitProgress("retrying", {
-          attempt,
-          maxAttempts: maxRetries + 1,
-          failedIndex: index
+        onProgress?.({
+          uploadId, uploadedBytes, totalBytes: file.size,
+          uploadedChunks: received.size, totalChunks,
+          percent: file.size === 0 ? 100 : Math.min(100, Math.round(uploadedBytes / file.size * 100)),
+          status, ...extra
         });
-        await delay(backoffDelayMs(attempt));
-      }
-    }
-  };
-
-  const runChunkRound = async (indices: number[]): Promise<RoundOutcome> => {
-    // Shared queue (single-threaded JS: shift() is atomic enough).
-    const queue: number[] = [...indices];
-    let outcome: RoundOutcome | null = null;
-    const setOutcome = (next: RoundOutcome): void => {
-      if (!outcome) outcome = next;
-    };
-
-    const worker = async (): Promise<void> => {
-      while (queue.length > 0 && !outcome) {
-        if (signal?.aborted) {
-          cancelled = true;
-          return;
-        }
-        const index = queue.shift();
-        if (index === undefined) return;
-        const { start, end } = getChunkRange(index, chunkSize, totalBytes);
-        // Length is fixed by the plan: exactly chunkSize bytes, except the last
-        // chunk which carries the remainder.
-        const expected = expectedChunkSize(index, chunkSize, totalBytes);
-        const blob = file.slice(start, end, mimeType);
-        const payloadError = verifyChunkPayload(index, blob.size, chunkSize, totalBytes);
-        if (payloadError) {
-          setOutcome({ kind: "failed", error: makeStatusError(payloadError, 400) });
-          return;
-        }
-        await putChunkWithRetry(index, blob, expected, setOutcome, () => outcome !== null);
-        if (outcome || signal?.aborted) return;
-        receivedSet.add(index);
-        emitProgress("uploading");
+      } catch {
+        // Presentation callbacks cannot change upload control flow.
       }
     };
+    const replaceReceived = (indices: number[]): void => {
+      received = new Set(indices);
+      uploadedBytes = indices.reduce((sum, index) => sum + expectedChunkSize(index, chunkSize, file.size), 0);
+    };
+    const removeReceived = (indices: number[]): void => {
+      for (const index of indices) {
+        if (received.delete(index)) uploadedBytes -= expectedChunkSize(index, chunkSize, file.size);
+      }
+    };
+    const adopt = (info: UploadInfoResponse | Awaited<ReturnType<typeof initFileUpload>>): void => {
+      if (!info || typeof info.uploadId !== "string" || !info.uploadId ||
+          (uploadId !== null && uploadId !== info.uploadId) ||
+          info.fileSize !== file.size || info.filename !== filename ||
+          !["active", "completing", "completed"].includes(info.status)) {
+        throw makeStatusError("服务端返回的上传会话与本地文件不一致");
+      }
+      const planError = verifyChunkPlan(info);
+      if (planError) throw makeStatusError(planError);
+      uploadId = info.uploadId;
+      chunkSize = info.chunkSize;
+      totalChunks = info.totalChunks;
+      replaceReceived(normalizeIndices(info.receivedChunks, totalChunks));
+      finished = info.status === "completed";
+      writeStoredResume(resumeKey, { uploadId, requestId, expiresAt: frozenExpiresAt }, persistentResume);
+    };
+    const cleanup = async (): Promise<boolean> => {
+      if (!uploadId) return false;
+      try {
+        await withTimeout((s) => abortFileUpload(uploadId as string, { signal: s }), 3000);
+        clearStoredUploadId(resumeKey, persistentResume);
+        return true;
+      } catch (error) {
+        if ([404, 410].includes(asUploadHttpError(error).status ?? 0)) {
+          clearStoredUploadId(resumeKey, persistentResume);
+          return true;
+        }
+        // Keep the idempotency record if cleanup failed or COMPLETE won a race.
+        return false;
+      }
+    };
+    const controlRequest = async <T>(action: (s: AbortSignal) => Promise<T>, conflict = false): Promise<T> => {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await withTimeout(action, chunkTimeoutMs, signal);
+        } catch (error) {
+          throwIfAborted(signal);
+          if (attempt >= maxRetries ||
+              !(isRetryableUploadError(error) || (conflict && asUploadHttpError(error).status === 409))) throw error;
+          emit("retrying", { attempt: attempt + 1, maxAttempts: maxRetries + 1 });
+          await abortableDelay(retryDelay(error, attempt + 1), signal);
+        }
+      }
+    };
+    const probe = async (): Promise<void> => {
+      for (let poll = 0; poll < SESSION_POLL_ATTEMPTS; poll += 1) {
+        const info = await controlRequest((s) => getUploadInfo(uploadId as string, { signal: s }));
+        adopt(info);
+        if (info.status !== "completing") return;
+        await abortableDelay(Math.min(2000, 500 * (poll + 1)), signal);
+      }
+      throw makeStatusError("上传正在完成，请稍后重试", 409);
+    };
 
-    const workers: Promise<void>[] = [];
-    const n = Math.max(1, Math.min(concurrency, queue.length));
-    for (let i = 0; i < n; i += 1) workers.push(worker());
-    await Promise.all(workers);
-    return outcome ?? { kind: "done" };
-  };
+    const runRound = async (indices: number[]): Promise<RoundOutcome> => {
+      const round = new AbortController();
+      const onAbort = () => round.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) round.abort();
+      let cursor = 0;
+      let failure: { error: unknown } | null = null;
+      const worker = async (): Promise<void> => {
+        while (cursor < indices.length && !failure && !round.signal.aborted) {
+          const index = indices[cursor++];
+          const { start, end } = getChunkRange(index, chunkSize, file.size);
+          const blob = file.slice(start, end, mimeType);
+          try {
+            const payloadError = verifyChunkPayload(index, blob.size, chunkSize, file.size);
+            if (payloadError) throw makeStatusError(payloadError);
+            for (let attempt = 0; ; attempt += 1) {
+              try {
+                const ack = await withTimeout((s) => uploadChunkBytes(uploadId as string, index, blob, {
+                  signal: s, expectedBytes: end - start
+                }), chunkTimeoutMs, round.signal);
+                if (!ack || ack.uploadId !== uploadId || ack.index !== index || ack.totalChunks !== totalChunks ||
+                    !Number.isSafeInteger(ack.receivedCount) || ack.receivedCount < 1 || ack.receivedCount > totalChunks) {
+                  throw makeStatusError("服务端返回的分片确认无效");
+                }
+                break;
+              } catch (error) {
+                throwIfAborted(round.signal);
+                if (attempt >= maxRetries || !isRetryableUploadError(error)) throw error;
+                emit("retrying", { attempt: attempt + 1, maxAttempts: maxRetries + 1, failedIndex: index });
+                await abortableDelay(retryDelay(error, attempt + 1), round.signal);
+              }
+            }
+            if (!failure && !round.signal.aborted && !received.has(index)) {
+              received.add(index);
+              uploadedBytes += end - start;
+              emit("uploading");
+            }
+          } catch (error) {
+            if (!failure) failure = { error };
+            round.abort();
+          }
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(concurrency, indices.length) }, worker));
+        throwIfAborted(signal);
+        return failure ? { kind: "error", error: (failure as { error: unknown }).error } : { kind: "done" };
+      } finally {
+        round.abort();
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
 
-  // -- Phase 3: complete (insert the clip against the pre-allocated file) ----
-  let uploadFinished = totalChunks === 0;
-  for (;;) {
-    throwIfAborted(signal);
-    if (cancelled || signal?.aborted) {
-      return abortUpload();
-    }
-
-    if (!uploadFinished) {
-      const missing = getMissingIndices(totalChunks, [...receivedSet]);
-      if (missing.length === 0) {
-        uploadFinished = true;
-      } else {
-        emitProgress(resumed && resumeRound === 0 ? "resuming" : "uploading");
-        const outcome = await runChunkRound(missing);
-        if (outcome.kind === "reset") {
-          resumeRound += 1;
-          if (resumeRound > MAX_CHUNK_ROUNDS) {
-            await discardResumeState();
-            const error = makeStatusError("服务端连续重置上传进度，请重新上传", 409);
-            emitProgress("failed");
+    try {
+      activeUploads.add(resumeKey);
+      emit("initializing");
+      throwIfAborted(signal);
+      if (stored?.uploadId) {
+        uploadId = stored.uploadId;
+        try {
+          const info = await controlRequest((s) => getUploadInfo(uploadId as string, { signal: s }));
+          adopt(info);
+          if (info.status === "completing") await probe();
+          if (!finished && frozenExpiresAt <= Date.now()) {
+            await cleanup();
+            clearStoredUploadId(resumeKey, persistentResume);
+            throw makeStatusError("原上传的片段过期时间已到，请重新创建");
+          }
+        } catch (error) {
+          const status = asUploadHttpError(error).status;
+          if (status !== 404 && status !== 410) throw error;
+          clearStoredUploadId(resumeKey, persistentResume);
+          uploadId = null;
+          stored = null;
+          requestId = makeRequestId();
+          frozenExpiresAt = options.clip.expiresAt;
+        }
+      }
+      if (!uploadId) {
+        if (frozenExpiresAt <= Date.now()) {
+          requestId = makeRequestId();
+          frozenExpiresAt = options.clip.expiresAt;
+        }
+        // Persist BEFORE sending INIT, including when its response is lost.
+        writeStoredResume(resumeKey, { uploadId: null, requestId, expiresAt: frozenExpiresAt }, persistentResume);
+        const init = await controlRequest((s) => initFileUpload({
+          ...options.clip, environmentId, expiresAt: frozenExpiresAt,
+          filename, fileSize: file.size, mimeType, requestId,
+          captchaToken: options.captchaToken, captchaProvider: options.captchaProvider
+        }, { signal: s }), true);
+        adopt(init);
+        if (init.status === "completing") await probe();
+      }
+      emit(stored || received.size > 0 ? "resuming" : "uploading");
+      let chunkRounds = 0;
+      let completeAttempts = 0;
+      for (;;) {
+        throwIfAborted(signal);
+        if (!finished) {
+          const missing = getMissingIndices(totalChunks, [...received]);
+          if (missing.length > 0) {
+            emit("uploading");
+            const outcome = await runRound(missing);
+            if (outcome.kind === "error") {
+              const kind = classifyChunkFailure(outcome.error);
+              if (kind === "gone") clearStoredUploadId(resumeKey, persistentResume);
+              if ((kind !== "reset" && kind !== "session") || ++chunkRounds > MAX_CHUNK_ROUNDS) throw outcome.error;
+              if (kind === "reset") {
+                const reset = normalizeIndices(asUploadHttpError(outcome.error).missing, totalChunks);
+                if (reset.length === 0) throw outcome.error;
+                removeReceived(reset);
+                emit("restarting");
+              } else {
+                await probe();
+              }
+            }
+            continue;
+          }
+        }
+        emit("finalizing");
+        try {
+          completeStarted = true;
+          const result = await withTimeout((s) => completeUpload(uploadId as string, { signal: s }), completeTimeoutMs, signal);
+          clearStoredUploadId(resumeKey, persistentResume);
+          // A successful COMPLETE is authoritative even if another attempt
+          // supplied some ranges or this response arrived during cancellation.
+          replaceReceived(Array.from({ length: totalChunks }, (_, i) => i));
+          emit("completed");
+          return result;
+        } catch (error) {
+          throwIfAborted(signal);
+          const kind = classifyCompleteFailure(error);
+          if (kind === "unrecoverable" || kind === "gone") {
+            await cleanup();
+            clearStoredUploadId(resumeKey, persistentResume);
             throw error;
           }
-          // The server's list is authoritative: drop exactly those receipts and
-          // re-send them in the next round.
-          for (const idx of outcome.missing) receivedSet.delete(idx);
-          emitProgress("restarting");
-          continue;
+          if (completeAttempts++ >= MAX_COMPLETE_RETRIES) throw error;
+          if (kind === "missing") {
+            const missing = normalizeIndices(asUploadHttpError(error).missing, totalChunks);
+            if (missing.length === 0) throw error;
+            removeReceived(missing);
+            finished = false;
+            emit("restarting");
+          } else {
+            await abortableDelay(retryDelay(error, completeAttempts), signal);
+          }
         }
-        if (outcome.kind === "completed") {
-          // Finished by another attempt/device: complete replays the clip.
-          uploadFinished = true;
-        } else if (outcome.kind === "gone") {
-          clearStoredUploadId(resumeKey);
-          emitProgress("failed");
-          throw outcome.error;
-        } else if (outcome.kind === "failed") {
-          emitProgress("failed");
-          throw outcome.error;
-        }
-        continue;
       }
-    }
-
-    // Every range is written and fsynced; COMPLETE has no merge step, it only
-    // verifies the receipts and inserts the clip row.
-    emitProgress("finalizing");
-    try {
-      const clip = await doComplete();
-      clearStoredUploadId(resumeKey);
-      emitProgress("completed");
-      return clip;
     } catch (error) {
-      if (signal?.aborted || cancelled) {
-        return abortUpload();
+      if (signal?.aborted) {
+        const cleaned = await cleanup();
+        emit("cancelled");
+        throw Object.assign(new DOMException("Upload cancelled", "AbortError"), {
+          completionUncertain: (completeStarted || finished) && !cleaned
+        });
       }
-      completeAttempts += 1;
-      const kind = classifyCompleteFailure(error);
-      const missing = asUploadHttpError(error).missing;
-      if (Array.isArray(missing) && missing.length > 0 && completeAttempts <= MAX_COMPLETE_ATTEMPTS) {
-        // A range lost its receipt between phases: re-upload exactly those and
-        // complete again.
-        for (const idx of missing) receivedSet.delete(idx);
-        uploadFinished = false;
-        continue;
-      }
-      if ((kind === "conflict" || kind === "retryable") && completeAttempts <= MAX_COMPLETE_ATTEMPTS) {
-        // 409 = another completer is running or the session already completed
-        // (the retry returns the stored clip); 5xx/network = transient.
-        await delay(backoffDelayMs(completeAttempts));
-        continue;
-      }
-      if (kind === "unrecoverable" || kind === "gone") {
-        await discardResumeState();
-      }
-      if (kind === "gone") {
-        clearStoredUploadId(resumeKey);
-      }
-      emitProgress("failed");
+      emit("failed");
       throw error;
+    } finally {
+      activeUploads.delete(resumeKey);
     }
+  };
+
+  // Web Locks also serialize matching uploads across tabs when supported.
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request(resumeKey, { ifAvailable: true }, (lock) => {
+      if (!lock) throw makeStatusError("此文件正在另一个页面上传", 409);
+      return perform();
+    });
   }
+  return perform();
 };

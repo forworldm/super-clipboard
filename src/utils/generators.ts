@@ -2,24 +2,25 @@ const digits = "0123456789";
 const tokenAlphabet =
   "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
-export const generateAccessCode = (length = 5): string => {
+const randomCredential = (alphabet: string, length: number): string => {
+  if (!Number.isInteger(length) || length < 1 || length > 1024) throw new RangeError("Invalid credential length");
+  const crypto = globalThis.crypto;
+  if (!crypto?.getRandomValues) throw new Error("Secure random numbers are unavailable");
+  const limit = 256 - (256 % alphabet.length);
+  const bytes = new Uint8Array(32);
   let result = "";
-  for (let index = 0; index < length; index += 1) {
-    const randomIndex = Math.floor(Math.random() * digits.length);
-    result += digits[randomIndex];
+  while (result.length < length) {
+    crypto.getRandomValues(bytes);
+    for (const value of bytes) {
+      if (value < limit) result += alphabet[value % alphabet.length];
+      if (result.length === length) break;
+    }
   }
   return result;
 };
 
-export const generateToken = (length = 12): string => {
-  let result = "";
-  const alphabetLength = tokenAlphabet.length;
-  for (let index = 0; index < length; index += 1) {
-    const randomIndex = Math.floor(Math.random() * alphabetLength);
-    result += tokenAlphabet[randomIndex];
-  }
-  return result;
-};
+export const generateAccessCode = (length = 5): string => randomCredential(digits, length);
+export const generateToken = (length = 12): string => randomCredential(tokenAlphabet, length);
 
 export const hoursToMilliseconds = (hours: number): number =>
   Math.round(hours * 60 * 60 * 1000);

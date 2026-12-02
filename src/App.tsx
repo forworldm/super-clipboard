@@ -4,7 +4,7 @@ import {
   ClipType,
   RemoteClip
 } from "./store/useClipboardStore";
-import { readFromClipboard, writeToClipboard } from "./utils/clipboard";
+import { readFromClipboard, writeToClipboard, writeDeferredToClipboard } from "./utils/clipboard";
 import {
   generateAccessCode,
   generateToken,
@@ -18,9 +18,14 @@ import {
   fetchRemoteClip,
   registerPersistentToken,
   fetchAppConfig,
+  incrementRemoteClip,
+  asUploadHttpError,
   type AppConfig
 } from "./utils/api";
 import { uploadFileChunked, type UploadProgress } from "./utils/uploads";
+import { SETTINGS_STORAGE_KEY } from "./store/settings";
+import { writePreference } from "./utils/preferences";
+import { withTimeout } from "./utils/async";
 import "./App.css";
 import { useI18n } from "./i18n/I18nProvider";
 import type { Locale } from "./i18n/locales";
@@ -32,9 +37,9 @@ const buildRelativeAccessPath = (value: string): string => {
     return "";
   }
   if (typeof window === "undefined") {
-    return `/${trimmed}`;
+    return `/${encodeURIComponent(trimmed)}`;
   }
-  const target = new URL(`./${trimmed}`, window.location.href);
+  const target = new URL(`/${encodeURIComponent(trimmed)}`, window.location.origin);
   return target.toString();
 };
 
@@ -43,7 +48,6 @@ type ToastState = {
   message: string;
 };
 
-const SETTINGS_STORAGE_KEY = "super-clipboard::settings";
 const THEME_STORAGE_KEY = "super-clipboard::theme";
 const MIN_EXPIRY_HOURS = 1;
 const MAX_EXPIRY_HOURS = 120;
@@ -118,6 +122,13 @@ const App = () => {
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [isCancellingUpload, setIsCancellingUpload] = useState(false);
   const uploadControllerRef = useRef<AbortController | null>(null);
+  const creationRef = useRef(false);
+  const savingSettingsRef = useRef(false);
+  const mountedRef = useRef(true);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const copyRequestsRef = useRef(new Set<string>());
+  const [copyingClipIds, setCopyingClipIds] = useState(new Set<string>());
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
 
   const [toast, setToast] = useState<ToastState | null>(emptyToast);
   const [isImportingClipboard, setIsImportingClipboard] = useState(false);
@@ -130,7 +141,8 @@ const App = () => {
   const [captchaResetKey, setCaptchaResetKey] = useState(0);
   const [captchaConfig, setCaptchaConfig] = useState<AppConfig | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialThemeMode);
-  const [isSettingsInitialized, setIsSettingsInitialized] = useState(false);
+  const [configFailed, setConfigFailed] = useState(false);
+  const [configRetry, setConfigRetry] = useState(0);
   const tRef = useRef(t);
 
   const isDarkTheme = themeMode === "dark";
@@ -167,72 +179,46 @@ const App = () => {
   }, [t]);
 
   useEffect(() => {
-    try {
-      const rawSettings = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-      if (rawSettings) {
-        const parsed = JSON.parse(rawSettings) as Partial<{
-          persistentToken: unknown;
-          tokenUpdatedAt: unknown;
-          tokenLastUsedAt: unknown;
-          environmentId: unknown;
-        }>;
-        const sanitized = {
-          persistentToken:
-            typeof parsed.persistentToken === "string" ? parsed.persistentToken : "",
-          tokenUpdatedAt:
-            typeof parsed.tokenUpdatedAt === "number" ? parsed.tokenUpdatedAt : null,
-          tokenLastUsedAt:
-            typeof parsed.tokenLastUsedAt === "number" ? parsed.tokenLastUsedAt : null,
-          environmentId:
-            typeof parsed.environmentId === "string" && parsed.environmentId
-              ? parsed.environmentId
-              : crypto.randomUUID()
-        };
-        updateSettings(sanitized);
-      }
-    } catch (error) {
-      console.warn("Failed to load environment settings:", error);
-    } finally {
-      setIsSettingsInitialized(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadControllerRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
-    if (!isSettingsInitialized || !settings.environmentId) {
-      return;
-    }
-
-    let cancelled = false;
-
+    const environmentId = settings.environmentId;
+    let disposed = false;
+    let loading = false;
+    let controller: AbortController | null = null;
     const loadRemoteClips = async () => {
+      if (loading || disposed) return;
+      loading = true;
+      controller = new AbortController();
+      const version = useClipboardStore.getState().remoteClipsVersion;
       try {
-        const clips = await listRemoteClips(settings.environmentId);
-        if (!cancelled) {
-          setRemoteClips(clips);
-        }
+        const clips = await withTimeout((signal) => listRemoteClips(environmentId, signal), 30_000, controller.signal);
+        if (!disposed) setRemoteClips(clips, { environmentId, version });
       } catch (error) {
-        const message = tRef.current("toast.loadFailed");
-        console.warn(message, error);
-        if (!cancelled) {
-          setToast({ kind: "error", message });
+        if (!disposed && !controller.signal.aborted) {
+          console.warn("Failed to load clips", error);
+          setToast({ kind: "error", message: tRef.current("toast.loadFailed") });
         }
+      } finally {
+        loading = false;
       }
     };
-
     void loadRemoteClips();
-    const timer = window.setInterval(() => {
-      void loadRemoteClips();
-    }, 60_000);
-
+    const timer = window.setInterval(() => void loadRemoteClips(), 60_000);
     return () => {
-      cancelled = true;
+      disposed = true;
+      controller?.abort();
       window.clearInterval(timer);
     };
-  }, [isSettingsInitialized, setRemoteClips, settings.environmentId]);
+  }, [setRemoteClips, settings.environmentId]);
 
   useEffect(() => {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    writePreference(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   }, [settings]);
 
   useEffect(() => {
@@ -253,16 +239,22 @@ const App = () => {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setConfigFailed(false);
     const loadConfig = async () => {
       try {
-        const config = await fetchAppConfig();
-        setCaptchaConfig(config);
+        const config = await withTimeout((signal) => fetchAppConfig(signal), 10_000, controller.signal);
+        if (!controller.signal.aborted) setCaptchaConfig(config);
       } catch (error) {
-        console.warn("Failed to load app config", error);
+        if (!controller.signal.aborted) {
+          setConfigFailed(true);
+          console.warn("Failed to load app config", error);
+        }
       }
     };
     void loadConfig();
-  }, []);
+    return () => controller.abort();
+  }, [configRetry]);
 
   useEffect(() => {
     if (!settings.persistentToken) {
@@ -311,6 +303,7 @@ const App = () => {
   const resetForm = () => {
     setTextContent("");
     setSelectedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
     setExpiresInHours(DEFAULT_EXPIRY_HOURS);
     setMaxDownloads(DEFAULT_MAX_DOWNLOADS);
     setShortCode(generateAccessCode());
@@ -329,7 +322,9 @@ const App = () => {
   const handleImportClipboard = async () => {
     setIsImportingClipboard(true);
     const fromSystem = await readFromClipboard();
+    if (!mountedRef.current) return;
     setIsImportingClipboard(false);
+    if (creationRef.current) return;
     if (!fromSystem) {
       setToast({
         kind: "error",
@@ -360,6 +355,7 @@ const App = () => {
         fallbackName?: string;
       }
     ): Promise<boolean> => {
+      setUploadProgress(null);
       // Chunked upload: keep the File handle (sliced per chunk on demand)
       // instead of base64-ing the whole file into memory (old dataUrl path).
       if (file.size > effectiveMaxFileSize) {
@@ -396,7 +392,7 @@ const App = () => {
   );
 
   useEffect(() => {
-    if (type !== "file") {
+    if (type !== "file" || isCreatingClip) {
       return;
     }
 
@@ -455,12 +451,13 @@ const App = () => {
     return () => {
       window.removeEventListener("paste", handlePaste);
     };
-  }, [processFile, t, type]);
+  }, [isCreatingClip, processFile, t, type]);
 
   const handleFileSelect = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) {
       setSelectedFile(null);
+      setUploadProgress(null);
       return;
     }
 
@@ -484,6 +481,9 @@ const App = () => {
       case "resuming":
         return t("upload.resuming");
       case "retrying":
+        if (progress.failedIndex === undefined) {
+          return t("upload.retryingRequest", { attempt: progress.attempt ?? 1, max: progress.maxAttempts ?? 1 });
+        }
         return t("upload.retrying", {
           index: progress.failedIndex ?? 0,
           attempt: progress.attempt ?? 1,
@@ -506,7 +506,12 @@ const App = () => {
   };
 
   const handleCreateRemoteClip = async () => {
-    if (isCreatingClip) {
+    if (creationRef.current || savingSettingsRef.current || isImportingClipboard) {
+      return;
+    }
+    if (!captchaConfig) return;
+    if (type === "file" && selectedFile && selectedFile.size > effectiveMaxFileSize) {
+      setToast({ kind: "error", message: t("toast.fileTooLarge") });
       return;
     }
     const trimmedText = textContent.trim();
@@ -527,7 +532,7 @@ const App = () => {
     }
 
     if (
-      Number.isNaN(expiresInHours) ||
+      !Number.isFinite(expiresInHours) ||
       expiresInHours < MIN_EXPIRY_HOURS ||
       expiresInHours > MAX_EXPIRY_HOURS
     ) {
@@ -538,7 +543,7 @@ const App = () => {
       return;
     }
 
-    if (Number.isNaN(maxDownloads) || maxDownloads < 1 || maxDownloads > 500) {
+    if (!Number.isSafeInteger(maxDownloads) || maxDownloads < 1 || maxDownloads > 500) {
       setToast({
         kind: "info",
         message: t("toast.downloadLimitInvalid")
@@ -611,11 +616,13 @@ const App = () => {
       return;
     }
 
+    const controller = new AbortController();
+    uploadControllerRef.current = controller;
+    creationRef.current = true;
+    setIsCreatingClip(true);
+
     // File path: chunked multi-POST upload (no giant base64 body).
     if (type === "file" && selectedFile) {
-      const controller = new AbortController();
-      uploadControllerRef.current = controller;
-      setIsCreatingClip(true);
       setIsCancellingUpload(false);
       setUploadProgress({
         uploadId: null,
@@ -646,18 +653,22 @@ const App = () => {
           // so complete has no merge step -- it only inserts the clip row.
           captchaToken: isCaptchaEnabled ? captchaToken : undefined,
           captchaProvider: captchaProvider ?? undefined,
+          expiryDurationMs: hoursToMilliseconds(expiresInHours),
           concurrency: 3,
           signal: controller.signal,
-          onProgress: (p) => setUploadProgress({ ...p })
+          onProgress: (p) => {
+            if (mountedRef.current && uploadControllerRef.current === controller) setUploadProgress(p);
+          }
         });
 
+        if (!mountedRef.current || useClipboardStore.getState().settings.environmentId !== settings.environmentId) return;
         upsertRemoteClip(created);
         setToast({
           kind: "success",
           message: t("toast.createSuccess.file")
         });
 
-        if (usingToken) {
+        if (usingToken && useClipboardStore.getState().settings.persistentToken === tokenValue) {
           updateSettings({
             tokenLastUsedAt: nowTs
           });
@@ -669,11 +680,12 @@ const App = () => {
         resetForm();
         setUploadProgress(null);
       } catch (error) {
+        if (!mountedRef.current) return;
         if (
-          (error instanceof DOMException && error.name === "AbortError") ||
-          (error instanceof Error && error.message.toLowerCase().includes("cancel"))
+          controller.signal.aborted || (error instanceof Error && error.name === "AbortError")
         ) {
-          setToast({ kind: "info", message: t("toast.uploadCancelled") });
+          setToast({ kind: "info", message: t(asUploadHttpError(error).completionUncertain
+            ? "toast.uploadCompletionUncertain" : "toast.uploadCancelled") });
           setUploadProgress((prev) =>
             prev ? { ...prev, status: "cancelled" } : prev
           );
@@ -711,18 +723,18 @@ const App = () => {
         }
       } finally {
         uploadControllerRef.current = null;
-        setIsCreatingClip(false);
-        setIsCancellingUpload(false);
-        if (isCaptchaEnabled) {
-          resetCaptcha();
+        creationRef.current = false;
+        if (mountedRef.current) {
+          setIsCreatingClip(false);
+          setIsCancellingUpload(false);
+          if (isCaptchaEnabled) resetCaptcha();
         }
       }
       return;
     }
 
-    setIsCreatingClip(true);
     try {
-      const created = await createRemoteClip({
+      const created = await withTimeout((signal) => createRemoteClip({
         type,
         expiresAt: Date.now() + hoursToMilliseconds(expiresInHours),
         maxDownloads,
@@ -732,15 +744,16 @@ const App = () => {
         captchaToken: isCaptchaEnabled ? captchaToken : undefined,
         captchaProvider: captchaProvider ?? undefined,
         payload: { text: trimmedText }
-      });
+      }, signal), 30_000, controller.signal);
 
+      if (!mountedRef.current || useClipboardStore.getState().settings.environmentId !== settings.environmentId) return;
       upsertRemoteClip(created);
       setToast({
         kind: "success",
         message: t("toast.createSuccess.text")
       });
 
-      if (usingToken) {
+      if (usingToken && useClipboardStore.getState().settings.persistentToken === tokenValue) {
         updateSettings({
           tokenLastUsedAt: nowTs
         });
@@ -751,13 +764,16 @@ const App = () => {
       }
       resetForm();
     } catch (error) {
+      if (!mountedRef.current) return;
       const message =
         error instanceof Error ? error.message : t("toast.createFailed");
       setToast({ kind: "error", message });
     } finally {
-      setIsCreatingClip(false);
-      if (isCaptchaEnabled) {
-        resetCaptcha();
+      uploadControllerRef.current = null;
+      creationRef.current = false;
+      if (mountedRef.current) {
+        setIsCreatingClip(false);
+        if (isCaptchaEnabled) resetCaptcha();
       }
     }
   };
@@ -785,14 +801,15 @@ const App = () => {
     );
   };
 
-  const refreshRemoteClip = async (clipId: string) => {
+  const refreshRemoteClip = async (clipId: string, environmentId: string) => {
+    const current = () => mountedRef.current && useClipboardStore.getState().settings.environmentId === environmentId;
+    if (!current()) return;
     try {
-      const fresh = await fetchRemoteClip(clipId, settings.environmentId);
-      updateRemoteClip(clipId, fresh);
+      const fresh = await fetchRemoteClip(clipId, environmentId);
+      if (current()) updateRemoteClip(clipId, fresh);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : t("toast.clipAutoDeleted");
-      if (/未找到|不存在|过期|销毁/.test(message)) {
+      if (!current()) return;
+      if ([404, 410].includes(asUploadHttpError(error).status ?? 0)) {
         removeClipFromStore(clipId);
         setToast({ kind: "info", message: t("toast.clipAutoDeleted") });
       } else {
@@ -823,32 +840,39 @@ const App = () => {
     });
 
     window.setTimeout(() => {
-      void refreshRemoteClip(clip.id);
+      void refreshRemoteClip(clip.id, settings.environmentId);
     }, 800);
   };
 
   const handleCopyRemoteText = async (clip: RemoteClip) => {
-    const text = clip.payload.text ?? "";
-    if (!text) {
-      setToast({
-        kind: "error",
-        message: t("toast.clipEmpty")
-      });
+    if (!clip.payload.text) {
+      setToast({ kind: "error", message: t("toast.clipEmpty") });
       return;
     }
-
-    const ok = await writeToClipboard(text);
-    setToast(
-      ok
-        ? {
-            kind: "success",
-            message: t("toast.copySuccess", { target: t("copy.target.text") })
-          }
-        : {
-            kind: "error",
-            message: t("toast.copyFailed", { target: t("copy.target.text") })
-          }
-    );
+    if (copyRequestsRef.current.has(clip.id)) return;
+    copyRequestsRef.current.add(clip.id);
+    setCopyingClipIds(new Set(copyRequestsRef.current));
+    const environmentId = settings.environmentId;
+    const current = () => mountedRef.current && useClipboardStore.getState().settings.environmentId === environmentId;
+    try {
+      const text = incrementRemoteClip(clip.id, environmentId).then((result) => {
+        if (!current()) throw new DOMException("View changed", "AbortError");
+        if (result.removed) removeClipFromStore(clip.id);
+        else updateRemoteClip(clip.id, result.clip);
+        return result.clip.payload.text ?? "";
+      });
+      const ok = await writeDeferredToClipboard(text);
+      if (current()) setToast(ok
+        ? { kind: "success", message: t("toast.copySuccess", { target: t("copy.target.text") }) }
+        : { kind: "error", message: t("toast.copyFailed", { target: t("copy.target.text") }) });
+    } catch (error) {
+      if (!current()) return;
+      if ([404, 410].includes(asUploadHttpError(error).status ?? 0)) removeClipFromStore(clip.id);
+      setToast({ kind: "error", message: asUploadHttpError(error).message });
+    } finally {
+      copyRequestsRef.current.delete(clip.id);
+      if (mountedRef.current) setCopyingClipIds(new Set(copyRequestsRef.current));
+    }
   };
 
   const handleRemoveRemoteClip = async (clipId: string) => {
@@ -872,6 +896,7 @@ const App = () => {
   };
 
   const handleCloseSettings = () => {
+    if (savingSettingsRef.current) return;
     setIsSettingsOpen(false);
     setSettingsTokenDraft(settings.persistentToken);
   };
@@ -881,6 +906,7 @@ const App = () => {
   };
 
   const handleSaveSettings = async () => {
+    if (savingSettingsRef.current || creationRef.current) return;
     const trimmedToken = settingsTokenDraft.trim();
     if (trimmedToken && trimmedToken.length < 7) {
       setToast({
@@ -906,11 +932,14 @@ const App = () => {
       return;
     }
 
+    savingSettingsRef.current = true;
+    setIsSavingSettings(true);
     try {
       const registration = await registerPersistentToken(
         trimmedToken,
         settings.environmentId
       );
+      if (!mountedRef.current) return;
       updateSettings({
         persistentToken: trimmedToken,
         tokenUpdatedAt: registration.updatedAt,
@@ -924,6 +953,7 @@ const App = () => {
       });
       setIsSettingsOpen(false);
     } catch (error) {
+      if (!mountedRef.current) return;
       const reason = error instanceof Error ? error.message : "";
       setToast({
         kind: "error",
@@ -931,6 +961,9 @@ const App = () => {
           ? t("toast.tokenRegisterFailed", { reason })
           : t("toast.tokenRegisterFailedFallback")
       });
+    } finally {
+      savingSettingsRef.current = false;
+      if (mountedRef.current) setIsSavingSettings(false);
     }
   };
 
@@ -1031,6 +1064,7 @@ const App = () => {
               type="button"
               className="icon-button settings-trigger"
               onClick={handleOpenSettings}
+              disabled={isCreatingClip || isSavingSettings}
               aria-label={t("hero.settings")}
               title={t("hero.settings")}
             >
@@ -1088,7 +1122,7 @@ const App = () => {
                 type="button"
                 className="btn btn--primary"
                 onClick={handleImportClipboard}
-                disabled={isImportingClipboard || type !== "text"}
+                disabled={isCreatingClip || isImportingClipboard || type !== "text"}
                 title={
                   type === "text"
                     ? t("tooltip.importClipboard")
@@ -1111,6 +1145,7 @@ const App = () => {
                     <button
                       type="button"
                       className={`pill ${type === "text" ? "pill--active" : ""}`}
+                      disabled={isCreatingClip || isImportingClipboard}
                       onClick={() => setType("text")}
                     >
                       {t("form.textType")}
@@ -1118,6 +1153,7 @@ const App = () => {
                     <button
                       type="button"
                       className={`pill ${type === "file" ? "pill--active" : ""}`}
+                      disabled={isCreatingClip || isImportingClipboard}
                       onClick={() => setType("file")}
                     >
                       {t("form.fileType")}
@@ -1129,6 +1165,7 @@ const App = () => {
                   <label className="field">
                     <span className="field__label">{t("form.textLabel")}</span>
                     <textarea
+                      disabled={isCreatingClip}
                       value={textContent}
                       onChange={(event) => setTextContent(event.target.value)}
                       placeholder={t("form.textPlaceholder")}
@@ -1138,7 +1175,7 @@ const App = () => {
                 ) : (
                   <label className="field">
                     <span className="field__label">{t("form.fileLabel")}</span>
-                    <input type="file" onChange={handleFileSelect} accept="*" />
+                    <input ref={fileInputRef} type="file" onChange={handleFileSelect} disabled={isCreatingClip} accept="*" />
                     {selectedFile ? (
                       <div className="file-preview">
                         <span className="file-preview__name">
@@ -1187,7 +1224,8 @@ const App = () => {
                         uploadProgress.status === "retrying" ||
                         uploadProgress.status === "resuming" ||
                         uploadProgress.status === "initializing" ||
-                        uploadProgress.status === "restarting") ? (
+                        uploadProgress.status === "restarting" ||
+                        uploadProgress.status === "finalizing") ? (
                         <button
                           type="button"
                           className="btn btn--tiny btn--danger"
@@ -1212,6 +1250,7 @@ const App = () => {
                     type="number"
                     min={MIN_EXPIRY_HOURS}
                     max={MAX_EXPIRY_HOURS}
+                    disabled={isCreatingClip}
                     value={expiresInHours}
                     onChange={(event) => setExpiresInHours(Number(event.target.value))}
                   />
@@ -1229,6 +1268,7 @@ const App = () => {
                     type="number"
                     min={1}
                     max={500}
+                    disabled={isCreatingClip}
                     value={maxDownloads}
                     onChange={(event) => {
                       const value = Number(event.target.value);
@@ -1243,6 +1283,7 @@ const App = () => {
                         key={option}
                         type="button"
                         className="btn btn--tiny"
+                        disabled={isCreatingClip}
                         onClick={() => setMaxDownloads(option)}
                       >
                         {t("form.maxDownloadsOption", { value: option })}
@@ -1254,7 +1295,7 @@ const App = () => {
                   </span>
                 </label>
 
-                <fieldset className="field field--group">
+                <fieldset className="field field--group" disabled={isCreatingClip}>
                   <legend className="field__label">{t("form.accessCredential")}</legend>
                   <label className="radio">
                     <input
@@ -1342,11 +1383,19 @@ const App = () => {
                   </div>
                 ) : null}
 
+                {configFailed ? (
+                  <div role="alert" className="field__hint field__hint--error">
+                    {t("toast.loadFailed")}
+                    <button type="button" className="btn btn--tiny" onClick={() => setConfigRetry((n) => n + 1)}>
+                      {t("buttons.refresh")}
+                    </button>
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn--secondary btn--full"
                   onClick={handleCreateRemoteClip}
-                  disabled={isCreatingClip || (isCaptchaEnabled && !captchaToken)}
+                  disabled={isCreatingClip || isImportingClipboard || isSavingSettings || !captchaConfig || (isCaptchaEnabled && !captchaToken)}
                 >
                   {isCreatingClip ? t("buttons.creating") : t("buttons.create")}
                 </button>
@@ -1483,8 +1532,8 @@ const App = () => {
                         <button
                           type="button"
                           className="btn btn--tiny"
-                          onClick={() => handleCopyRemoteText(clip)}
-                          disabled={inactive}
+                          onClick={() => void handleCopyRemoteText(clip)}
+                          disabled={inactive || copyingClipIds.has(clip.id)}
                         >
                           {t("buttons.copyText")}
                         </button>
@@ -1527,6 +1576,7 @@ const App = () => {
                 type="button"
                 className="btn btn--ghost btn--tiny"
                 onClick={handleCloseSettings}
+                disabled={isSavingSettings}
               >
                 {t("buttons.close")}
               </button>
@@ -1537,6 +1587,7 @@ const App = () => {
                 <span className="field__label">{t("modal.tokenLabel")}</span>
                 <div className="field field--compact">
                   <input
+                    disabled={isSavingSettings}
                     value={settingsTokenDraft}
                     onChange={(event) => setSettingsTokenDraft(event.target.value)}
                     placeholder={t("modal.tokenPlaceholder")}
@@ -1545,6 +1596,7 @@ const App = () => {
                     type="button"
                     className="btn btn--tiny"
                     onClick={handleGeneratePersistentToken}
+                    disabled={isSavingSettings}
                   >
                     {t("buttons.generateToken")}
                   </button>
@@ -1566,6 +1618,7 @@ const App = () => {
                 type="button"
                 className="btn btn--secondary"
                 onClick={handleSaveSettings}
+                disabled={isSavingSettings}
               >
                 {t("buttons.saveSettings")}
               </button>

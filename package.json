@@ -11,7 +11,7 @@
     "lint": "eslint \"src/**/*.{ts,tsx}\" --max-warnings=0",
     "typecheck": "tsc --noEmit",
     "backend:dev": "python -m backend",
-    "test": "vitest"
+    "test": "node scripts/run-tests.mjs"
   },
   "keywords": [
     "clipboard",
